@@ -1,0 +1,6 @@
+{
+  "name": "CF Worker DO Edge",
+  "description": "Modular Cloudflare Workers + Durable Objects edge tunnel and relay service.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -23,7 +23,7 @@
     ├── config/                # 环境变量、常量与默认优选域名列表 (cfip.js)
     ├── core/                  # 二进制/编解码工具、哈希加密、地址解析与 Socket 封装
     ├── durable/               # WorkerDO 统一运行时（状态加载、会话租约与路由分发）
-    ├── tunnel/                # 隧道协议头解析及 TCP / DNS / S5 / HTTP 中继转发
+    ├── tunnel/                # 隧道协议头解析、Mux 解复用 (mux.js) 及 TCP / DNS / S5 / HTTP 中继转发
     ├── telegram/              # TG Web 帧编解码、AES-CTR 流加密、令牌鉴权与多路会话
     ├── services/              # 节点链接生成、Base64 订阅组装与中继地址持久化
     ├── pages/                 # 登录页、管理面板页与 TG Web 桥接页 (单 WS 多路复用)
@@ -95,7 +95,7 @@ npm run lint
 
 ### 客户端注意事项
 
-- **v2rayN / 节点客户端**：客户端侧请**关闭 Mux 多路复用**（当前服务端仅处理标准 TCP `cmd=1` 与 DNS `cmd=2`，未实现客户端 Mux 拆包协议，开启会导致连接失败）。
+- **v2rayN / 节点客户端 Mux 多路复用**：已在独立模块 `src/tunnel/mux.js` 中补充实现 Xray `cmd=3`（`v1.mux.cool`）服务端解复用（支持 TCP 与 DNS 53 分流、帧分片/粘包重组及中继回退）。注意该能力属于**新增协议解析（原版 `_worker.js` 不包含）**，在客户端开启 Mux 后需实际配合 v2rayN 实测验证；如遇异常可暂时在客户端关闭 Mux。
 - **TG Web 通道**：支持 Web 桥接协议的客户端通过面板生成的分享链接直接连接 Worker 域名；由于不经过 `CFIP` 优选域名，需保证本地网络可直连 Worker 域名。
 
 ---
