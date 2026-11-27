@@ -1,0 +1,23 @@
+name = "cf-worker-do"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "EDGE_DO", class_name = "WorkerDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkerDO"]
+
+# Optional environment variables (configure via `wrangler secret put` or Cloudflare Dashboard)
+# [vars]
+# DO_NAME = "main"
+# PASSWORD = "123456"
+# UUID = "f0ebd662-288e-42cd-b679-87c4b4f587e4"
+# SUB_PATH = "link"
+# DISABLE_TROJAN = "false"
+# DISABLE_ECH = "true"
+# ECH = "cloudflare-ech.com+https://dns.alidns.com/dns-query"
+# SECRET = ""
