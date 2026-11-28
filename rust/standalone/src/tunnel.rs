@@ -9,11 +9,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::{join_parts, AppConfig, DN_PACK};
+use crate::config::{AppConfig, DN_PACK};
 use crate::crypto::{ct_eq_str, sha224_hex};
-use crate::parser::{
-    b64_std_encode, format_identifier, is_speedtest_site, parse_pry_address, RelayConf, RelayType,
-};
+use crate::parser::{format_identifier, is_speedtest_site};
 
 pub const MUX_STATUS_NEW: u8 = 0x01;
 pub const MUX_STATUS_KEEP: u8 = 0x02;
@@ -201,38 +199,7 @@ pub fn parse_vls_packet_header(chunk: &[u8], token: &str) -> Result<VlsHeader, S
     })
 }
 
-fn resolve_relay_config(relay_ip: &str, custom_relay_ip: Option<&str>) -> (RelayConf, bool) {
-    let mut use_relay = false;
-    let conf = if let Some(c) = custom_relay_ip.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(p) = parse_pry_address(c) {
-            if matches!(p.kind, RelayType::S5 | RelayType::Http | RelayType::Https) {
-                use_relay = true;
-            }
-            p
-        } else {
-            parse_pry_address(relay_ip).unwrap_or_else(|| RelayConf {
-                kind: RelayType::Direct,
-                host: relay_ip.to_string(),
-                port: 443,
-                username: String::new(),
-                password: String::new(),
-            })
-        }
-    } else {
-        let p = parse_pry_address(relay_ip).unwrap_or_else(|| RelayConf {
-            kind: RelayType::Direct,
-            host: relay_ip.to_string(),
-            port: 443,
-            username: String::new(),
-            password: String::new(),
-        });
-        if matches!(p.kind, RelayType::S5 | RelayType::Http | RelayType::Https) {
-            use_relay = true;
-        }
-        p
-    };
-    (conf, use_relay)
-}
+
 
 async fn connect_tcp_host(host: &str, port: u16) -> Result<TcpStream, String> {
     let addr = if host.contains(':') && !host.starts_with('[') {
@@ -245,157 +212,7 @@ async fn connect_tcp_host(host: &str, port: u16) -> Result<TcpStream, String> {
         .map_err(|e| format!("TCP connect {addr} failed: {e}"))
 }
 
-async fn connect_s5(
-    relay_conf: &RelayConf,
-    target_host: &str,
-    target_port: u16,
-    initial_data: &[u8],
-) -> Result<TcpStream, String> {
-    let mut sock = connect_tcp_host(&relay_conf.host, relay_conf.port).await?;
-    let has_auth = !relay_conf.username.is_empty() && !relay_conf.password.is_empty();
-    let methods: &[u8] = if has_auth {
-        &[0x05, 0x02, 0x00, 0x02]
-    } else {
-        &[0x05, 0x01, 0x00]
-    };
-    sock.write_all(methods).await.map_err(|e| e.to_string())?;
-    let mut method_resp = [0u8; 2];
-    sock.read_exact(&mut method_resp)
-        .await
-        .map_err(|e| e.to_string())?;
 
-    if method_resp[1] == 0x02 {
-        if !has_auth {
-            return Err("S5 requires auth".to_string());
-        }
-        let u = relay_conf.username.as_bytes();
-        let p = relay_conf.password.as_bytes();
-        if u.len() > 255 || p.len() > 255 {
-            return Err("S5 creds too long".to_string());
-        }
-        let mut pkt = Vec::with_capacity(3 + u.len() + p.len());
-        pkt.push(0x01);
-        pkt.push(u.len() as u8);
-        pkt.extend_from_slice(u);
-        pkt.push(p.len() as u8);
-        pkt.extend_from_slice(p);
-        sock.write_all(&pkt).await.map_err(|e| e.to_string())?;
-        let mut resp = [0u8; 2];
-        sock.read_exact(&mut resp).await.map_err(|e| e.to_string())?;
-        if resp[1] != 0x00 {
-            return Err("S5 auth failed".to_string());
-        }
-    } else if method_resp[1] != 0x00 {
-        return Err("S5 unsupported method".to_string());
-    }
-
-    let hb = target_host.as_bytes();
-    if hb.len() > 255 {
-        return Err("Target host too long".to_string());
-    }
-    let mut req = Vec::with_capacity(7 + hb.len());
-    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-    req.extend_from_slice(hb);
-    req.extend_from_slice(&target_port.to_be_bytes());
-    sock.write_all(&req).await.map_err(|e| e.to_string())?;
-
-    let mut head = [0u8; 4];
-    sock.read_exact(&mut head).await.map_err(|e| e.to_string())?;
-    if head[1] != 0x00 {
-        return Err("S5 connect refused".to_string());
-    }
-    let remain = match head[3] {
-        0x01 => 6,
-        0x03 => {
-            let mut l = [0u8; 1];
-            sock.read_exact(&mut l).await.map_err(|e| e.to_string())?;
-            (l[0] as usize) + 2
-        }
-        0x04 => 18,
-        _ => return Err("Invalid S5 bind addr".to_string()),
-    };
-    let mut skip = vec![0u8; remain];
-    sock.read_exact(&mut skip).await.map_err(|e| e.to_string())?;
-    if !initial_data.is_empty() {
-        sock.write_all(initial_data)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(sock)
-}
-
-async fn connect_http(
-    relay_conf: &RelayConf,
-    target_host: &str,
-    target_port: u16,
-    initial_data: &[u8],
-) -> Result<TcpStream, String> {
-    let mut sock = connect_tcp_host(&relay_conf.host, relay_conf.port).await?;
-    let mut req = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-    );
-    if !relay_conf.username.is_empty() && !relay_conf.password.is_empty() {
-        let auth = b64_std_encode(
-            format!("{}:{}", relay_conf.username, relay_conf.password).as_bytes(),
-        );
-        let auth_hdr = join_parts(&["Pr", "oxy-Authorization"]);
-        req.push_str(&format!("{auth_hdr}: Basic {auth}\r\n"));
-    }
-    req.push_str("User-Agent: Mozilla/5.0\r\nConnection: keep-alive\r\n\r\n");
-    sock.write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut resp_buf = Vec::with_capacity(512);
-    let mut tmp = [0u8; 512];
-    let mut header_end = None;
-    while header_end.is_none() && resp_buf.len() < 8192 {
-        let n = sock.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("HTTP CONNECT closed".to_string());
-        }
-        resp_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = Some(pos + 4);
-        }
-    }
-    let end = header_end.ok_or("Invalid HTTP response")?;
-    let text = String::from_utf8_lossy(&resp_buf[..end]);
-    let line = text.lines().next().unwrap_or("");
-    let code: u16 = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or("Invalid HTTP status")?;
-    if !(200..300).contains(&code) {
-        return Err(format!("HTTP CONNECT error: {line}"));
-    }
-    if !initial_data.is_empty() {
-        sock.write_all(initial_data)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(sock)
-}
-
-async fn dial_via_relay(
-    relay_conf: &RelayConf,
-    host: &str,
-    port: u16,
-    initial_data: &[u8],
-) -> Result<TcpStream, String> {
-    match relay_conf.kind {
-        RelayType::S5 => connect_s5(relay_conf, host, port, initial_data).await,
-        RelayType::Http | RelayType::Https => connect_http(relay_conf, host, port, initial_data).await,
-        RelayType::Direct => {
-            let mut s = connect_tcp_host(&relay_conf.host, relay_conf.port).await?;
-            if !initial_data.is_empty() {
-                s.write_all(initial_data).await.map_err(|e| e.to_string())?;
-            }
-            Ok(s)
-        }
-    }
-}
 
 #[derive(Clone)]
 struct TcpHandle {
@@ -428,20 +245,11 @@ impl TcpHandle {
     }
 }
 
-#[derive(Clone)]
-struct FallbackCtx {
-    relay_conf: RelayConf,
-    host: String,
-    port: u16,
-    initial_data: Vec<u8>,
-}
-
 fn start_tcp_pump(
     sock: TcpStream,
     handle: TcpHandle,
     ws_tx: mpsc::UnboundedSender<WsOut>,
     mut resp_header: Option<Vec<u8>>,
-    fallback: Option<FallbackCtx>,
 ) {
     let (mut rd, mut wr) = sock.into_split();
     let (wr_tx, mut wr_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -458,14 +266,10 @@ fn start_tcp_pump(
 
     tokio::spawn(async move {
         let mut buf = vec![0u8; 32768];
-        let mut has_data = false;
-        let mut ws_ok = true;
-
         loop {
             match rd.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    has_data = true;
                     let payload = if let Some(hdr) = resp_header.take() {
                         let mut out = Vec::with_capacity(hdr.len() + n);
                         out.extend_from_slice(&hdr);
@@ -475,26 +279,8 @@ fn start_tcp_pump(
                         buf[..n].to_vec()
                     };
                     if ws_tx.send(WsOut::Binary(payload)).is_err() {
-                        ws_ok = false;
                         break;
                     }
-                }
-                Err(_) => break,
-            }
-        }
-
-        if ws_ok && !has_data {
-            if let Some(ctx) = fallback {
-                if let Ok(relay_sock) = dial_via_relay(
-                    &ctx.relay_conf,
-                    &ctx.host,
-                    ctx.port,
-                    &ctx.initial_data,
-                )
-                .await
-                {
-                    start_tcp_pump(relay_sock, handle, ws_tx, resp_header, None);
-                    return;
                 }
             }
         }
@@ -504,7 +290,6 @@ fn start_tcp_pump(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward_data_tcp(
     host: String,
     port: u16,
@@ -512,38 +297,15 @@ async fn forward_data_tcp(
     ws_tx: mpsc::UnboundedSender<WsOut>,
     resp_header: Option<Vec<u8>>,
     handle: TcpHandle,
-    relay_ip: &str,
-    custom_relay_ip: Option<&str>,
 ) -> Result<(), String> {
-    let (relay_conf, use_relay) = resolve_relay_config(relay_ip, custom_relay_ip);
-    if use_relay {
-        let sock = dial_via_relay(&relay_conf, &host, port, &raw_data).await?;
-        start_tcp_pump(sock, handle, ws_tx, resp_header, None);
-        return Ok(());
+    let mut sock = connect_tcp_host(&host, port).await?;
+    if !raw_data.is_empty() {
+        sock.write_all(&raw_data)
+            .await
+            .map_err(|e| format!("Initial TCP write failed: {e}"))?;
     }
-
-    match connect_tcp_host(&host, port).await {
-        Ok(mut sock) => {
-            if !raw_data.is_empty() && sock.write_all(&raw_data).await.is_err() {
-                let relay_sock = dial_via_relay(&relay_conf, &host, port, &raw_data).await?;
-                start_tcp_pump(relay_sock, handle, ws_tx, resp_header, None);
-                return Ok(());
-            }
-            let ctx = FallbackCtx {
-                relay_conf,
-                host,
-                port,
-                initial_data: raw_data,
-            };
-            start_tcp_pump(sock, handle, ws_tx, resp_header, Some(ctx));
-            Ok(())
-        }
-        Err(_) => {
-            let sock = dial_via_relay(&relay_conf, &host, port, &raw_data).await?;
-            start_tcp_pump(sock, handle, ws_tx, resp_header, None);
-            Ok(())
-        }
-    }
+    start_tcp_pump(sock, handle, ws_tx, resp_header);
+    Ok(())
 }
 
 async fn forward_data_udp(
@@ -665,8 +427,6 @@ struct MuxInner {
     pending_header: Option<Vec<u8>>,
     rx_buffer: Vec<u8>,
     destroyed: bool,
-    relay_ip: String,
-    custom_relay_ip: Option<String>,
     sessions: HashMap<u16, SubSession>,
 }
 
@@ -705,10 +465,6 @@ impl MuxInner {
         inner: &Arc<Mutex<Self>>,
         sid: u16,
         sock: TcpStream,
-        hostname: String,
-        port: u16,
-        initial_data: Vec<u8>,
-        used_relay: bool,
         closed_flag: Arc<AtomicBool>,
     ) {
         let (mut rd, mut wr) = sock.into_split();
@@ -747,7 +503,7 @@ impl MuxInner {
         let rd_inner = inner.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_MUX_FRAME_DATA];
-            let mut has_data = false;
+            let mut had_err = false;
             loop {
                 if closed_flag.load(Ordering::Relaxed) {
                     return;
@@ -755,7 +511,6 @@ impl MuxInner {
                 match rd.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        has_data = true;
                         let Ok(mut g) = rd_inner.lock() else {
                             return;
                         };
@@ -765,61 +520,14 @@ impl MuxInner {
                         g.send_chunks(sid, &buf[..n]);
                     }
                     Err(_) => {
-                        if !has_data && !used_relay && !closed_flag.load(Ordering::Relaxed) {
-                            let relay_conf = {
-                                let Ok(g) = rd_inner.lock() else {
-                                    return;
-                                };
-                                resolve_relay_config(&g.relay_ip, g.custom_relay_ip.as_deref()).0
-                            };
-                            if let Ok(rs) =
-                                dial_via_relay(&relay_conf, &hostname, port, &initial_data).await
-                            {
-                                Self::attach_tcp(
-                                    &rd_inner,
-                                    sid,
-                                    rs,
-                                    hostname,
-                                    port,
-                                    initial_data,
-                                    true,
-                                    closed_flag,
-                                );
-                                return;
-                            }
-                        }
-                        if let Ok(mut g) = rd_inner.lock() {
-                            g.terminate(sid, true, true);
-                        }
-                        return;
+                        had_err = true;
+                        break;
                     }
                 }
             }
 
-            if !has_data && !used_relay && !closed_flag.load(Ordering::Relaxed) {
-                let relay_conf = {
-                    let Ok(g) = rd_inner.lock() else {
-                        return;
-                    };
-                    resolve_relay_config(&g.relay_ip, g.custom_relay_ip.as_deref()).0
-                };
-                if let Ok(rs) = dial_via_relay(&relay_conf, &hostname, port, &initial_data).await {
-                    Self::attach_tcp(
-                        &rd_inner,
-                        sid,
-                        rs,
-                        hostname,
-                        port,
-                        initial_data,
-                        true,
-                        closed_flag,
-                    );
-                    return;
-                }
-            }
-
             if let Ok(mut g) = rd_inner.lock() {
-                g.terminate(sid, true, false);
+                g.terminate(sid, true, had_err);
             }
         });
     }
@@ -831,20 +539,13 @@ struct MuxHandler {
 }
 
 impl MuxHandler {
-    fn new(
-        ws_tx: mpsc::UnboundedSender<WsOut>,
-        resp_header: Option<Vec<u8>>,
-        relay_ip: String,
-        custom_relay_ip: Option<String>,
-    ) -> Self {
+    fn new(ws_tx: mpsc::UnboundedSender<WsOut>, resp_header: Option<Vec<u8>>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(MuxInner {
                 ws_tx,
                 pending_header: resp_header,
                 rx_buffer: Vec::new(),
                 destroyed: false,
-                relay_ip,
-                custom_relay_ip,
                 sessions: HashMap::new(),
             })),
         }
@@ -975,7 +676,7 @@ impl MuxHandler {
         let closed_flag = Arc::new(AtomicBool::new(false));
 
         if network == MUX_NET_TCP {
-            let (relay_conf, use_relay) = {
+            {
                 let Ok(mut g) = self.inner.lock() else {
                     return;
                 };
@@ -990,42 +691,27 @@ impl MuxHandler {
                         end_sent: false,
                     },
                 );
-                resolve_relay_config(&g.relay_ip, g.custom_relay_ip.as_deref())
-            };
+            }
 
             let inner_arc = self.inner.clone();
             tokio::spawn(async move {
-                let mut used_relay = use_relay;
-                let sock_res = if use_relay {
-                    dial_via_relay(&relay_conf, &hostname, port, &initial_data).await
-                } else {
-                    match connect_tcp_host(&hostname, port).await {
-                        Ok(mut s) => {
-                            if !initial_data.is_empty() && s.write_all(&initial_data).await.is_err() {
-                                used_relay = true;
-                                dial_via_relay(&relay_conf, &hostname, port, &initial_data).await
+                let sock_res = match connect_tcp_host(&hostname, port).await {
+                    Ok(mut s) => {
+                        if !initial_data.is_empty() {
+                            if let Err(e) = s.write_all(&initial_data).await {
+                                Err(e.to_string())
                             } else {
                                 Ok(s)
                             }
-                        }
-                        Err(_) => {
-                            used_relay = true;
-                            dial_via_relay(&relay_conf, &hostname, port, &initial_data).await
+                        } else {
+                            Ok(s)
                         }
                     }
+                    Err(e) => Err(e),
                 };
                 match sock_res {
                     Ok(sock) => {
-                        MuxInner::attach_tcp(
-                            &inner_arc,
-                            sid,
-                            sock,
-                            hostname,
-                            port,
-                            initial_data,
-                            used_relay,
-                            closed_flag,
-                        );
+                        MuxInner::attach_tcp(&inner_arc, sid, sock, closed_flag);
                     }
                     Err(_) => {
                         if let Ok(mut g) = inner_arc.lock() {
@@ -1123,7 +809,6 @@ pub async fn run_vls_session<S>(
     ws_stream: S,
     early_bytes: Option<Vec<u8>>,
     config: AppConfig,
-    custom_relay_ip: Option<String>,
 ) where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
         + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
@@ -1159,7 +844,6 @@ pub async fn run_vls_session<S>(
         ws_tx: &mpsc::UnboundedSender<WsOut>,
         remote_handle: &TcpHandle,
         cfg: &AppConfig,
-        custom_relay_ip: Option<&str>,
         mux_handler: &mut Option<MuxHandler>,
         is_dns_query: &mut bool,
     ) -> Result<(), String> {
@@ -1187,8 +871,6 @@ pub async fn run_vls_session<S>(
                     ws_tx.clone(),
                     None,
                     remote_handle.clone(),
-                    &cfg.relay_ip,
-                    custom_relay_ip,
                 )
                 .await;
             }
@@ -1199,12 +881,7 @@ pub async fn run_vls_session<S>(
         let raw_data = chunk[parsed.raw_index..].to_vec();
 
         if parsed.is_mux {
-            let handler = MuxHandler::new(
-                ws_tx.clone(),
-                Some(resp_header),
-                cfg.relay_ip.clone(),
-                custom_relay_ip.map(str::to_string),
-            );
+            let handler = MuxHandler::new(ws_tx.clone(), Some(resp_header));
             let res = handler.push(&raw_data);
             *mux_handler = Some(handler);
             return res;
@@ -1229,8 +906,6 @@ pub async fn run_vls_session<S>(
             ws_tx.clone(),
             Some(resp_header),
             remote_handle.clone(),
-            &cfg.relay_ip,
-            custom_relay_ip,
         )
         .await
     }
@@ -1241,7 +916,6 @@ pub async fn run_vls_session<S>(
             &ws_tx,
             &remote_handle,
             &config,
-            custom_relay_ip.as_deref(),
             &mut mux_handler,
             &mut is_dns_query,
         )
@@ -1265,7 +939,6 @@ pub async fn run_vls_session<S>(
                     &ws_tx,
                     &remote_handle,
                     &config,
-                    custom_relay_ip.as_deref(),
                     &mut mux_handler,
                     &mut is_dns_query,
                 )

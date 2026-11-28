@@ -356,7 +356,7 @@ pub fn validate_handshake(body: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn cipher_from_head(head: &[u8], skey: &[u8], reverse: bool) -> Result<CtrStream, &'static str> {
+pub(crate) fn cipher_from_head(head: &[u8], skey: &[u8], reverse: bool) -> Result<CtrStream, &'static str> {
     if head.len() < 56 {
         return Err("Short header");
     }
@@ -499,11 +499,20 @@ impl PktBuffer {
     }
 }
 
+static INIT_TLS_PROVIDER: std::sync::Once = std::sync::Once::new();
+
+fn ensure_tls_provider() {
+    INIT_TLS_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 async fn connect_upstream_tg(
     target: u8,
     media: bool,
 ) -> Result<(mpsc::UnboundedSender<Option<Vec<u8>>>, mpsc::UnboundedReceiver<Option<Vec<u8>>>), String>
 {
+    ensure_tls_provider();
     let tg_domain = join_parts(&["web.tel", "egr", "am.org"]);
     let dc = target + 1;
     let hosts = [
@@ -635,21 +644,26 @@ fn spawn_encrypted_stream(
             }
         }
 
-        let Ok(mut in_dec) = cipher_from_head(&head, &skey, false) else {
-            return;
+        let init_ciphers = || -> Result<(CtrStream, CtrStream, [u8; 64], CtrStream, CtrStream, u8, u8, bool), &'static str> {
+            let mut in_dec = cipher_from_head(&head, &skey, false)?;
+            let in_enc = cipher_from_head(&head, &skey, true)?;
+            let dec_head = in_dec.crypt_vec(&head);
+            let (mode, target, media) = parse_head(&dec_head)?;
+            let up_head = make_head(mode, target, media);
+            let (up_wire, up_enc) = head_wire(&up_head)?;
+            let up_dec = cipher_from_head(&up_head, &[], true)?;
+            Ok((in_dec, in_enc, up_wire, up_enc, up_dec, mode, target, media))
         };
-        let Ok(mut in_enc) = cipher_from_head(&head, &skey, true) else {
-            return;
-        };
-        let dec_head = in_dec.crypt_vec(&head);
-        let Ok((mode, target, media)) = parse_head(&dec_head) else {
-            return;
-        };
-        let up_head = make_head(mode, target, media);
-        let Ok((up_wire, mut up_enc)) = head_wire(&up_head) else {
-            return;
-        };
-        let Ok(mut up_dec) = cipher_from_head(&up_head, &[], true) else {
+
+        let Ok((mut in_dec, mut in_enc, up_wire, mut up_enc, mut up_dec, mode, target, media)) =
+            init_ciphers()
+        else {
+            while let Some((_, ack)) = pending.pop_front() {
+                let _ = ack.send(false);
+            }
+            if let Ok(mut g) = inner.lock() {
+                let _ = g.end_stream(stream_id, true);
+            }
             return;
         };
 

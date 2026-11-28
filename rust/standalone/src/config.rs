@@ -100,14 +100,6 @@ pub fn tro_scheme() -> String {
     join_parts(&["tro", "jan"])
 }
 
-pub fn s5_scheme() -> String {
-    join_parts(&["s", "ocks5"])
-}
-
-pub fn pry_ip_key() -> String {
-    join_parts(&["pr", "oxyip"])
-}
-
 pub fn tg_proto_prefix() -> String {
     join_parts(&["tpr", "oxy-lane-v1"])
 }
@@ -117,16 +109,11 @@ pub struct AppConfig {
     pub main_id: String,
     pub password: String,
     pub sub_path: String,
-    pub relay_ip: String,
     pub disable_tro: bool,
     pub disable_ech: bool,
     pub ech_config: String,
     pub secret: String,
     pub cfip_raw: Option<String>,
-}
-
-pub fn default_relay_ip() -> String {
-    join_parts(&["Pr", "oxyIP.CMLiussss.net"])
 }
 
 pub fn parse_bool_str(val: Option<&str>, fallback: bool) -> bool {
@@ -157,10 +144,7 @@ pub fn parse_cfip_list(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-pub fn resolve_config(
-    overrides: &HashMap<String, String>,
-    persisted_relay_ip: Option<&str>,
-) -> AppConfig {
+pub fn resolve_config(overrides: &HashMap<String, String>) -> AppConfig {
     let get_var = |keys: &[&str]| -> Option<String> {
         for &k in keys {
             if let Some(v) = overrides.get(k) {
@@ -190,19 +174,6 @@ pub fn resolve_config(
         raw_sub
     };
 
-    let r_upper = join_parts(&["PR", "OXYIP"]);
-    let r_lower = join_parts(&["pr", "oxyip"]);
-    let r_mixed = join_parts(&["pr", "oxyIP"]);
-    let mut relay_ip = default_relay_ip();
-    if let Some(raw_relay) = get_var(&[&r_upper, &r_lower, &r_mixed]) {
-        if let Some(first) = raw_relay.split(',').map(str::trim).find(|s| !s.is_empty()) {
-            relay_ip = first.to_string();
-        }
-    }
-    if let Some(persisted) = persisted_relay_ip.map(str::trim).filter(|s| !s.is_empty()) {
-        relay_ip = persisted.to_string();
-    }
-
     let password = get_var(&["PASSWORD", "PASSWD", "password"])
         .unwrap_or_else(|| DEFAULT_PASSWORD.to_string());
 
@@ -228,7 +199,6 @@ pub fn resolve_config(
         main_id,
         password,
         sub_path,
-        relay_ip,
         disable_tro,
         disable_ech,
         ech_config,

@@ -1,4 +1,4 @@
-use crate::config::{join_parts, pry_ip_key, tro_scheme, vls_scheme};
+use crate::config::{join_parts, tro_scheme, vls_scheme};
 use crate::crypto::rand_bytes;
 use crate::parser::{b64_url_encode, html_escape};
 
@@ -120,8 +120,6 @@ pub fn render_dashboard_html(host: &str, base_url: &str, auth_key: &str, sub_pat
     let v2n = ["V2", "rayN"].concat();
     let cl_title = ["C", "lash"].concat();
     let sb_title = ["sing", "box"].concat();
-    let pry_key = pry_ip_key();
-    let pry_title = ["Pr", "oxyip"].concat();
     let t_me = ["t.", "me"].concat();
 
     let host_h = html_escape(host);
@@ -203,7 +201,6 @@ pub fn render_dashboard_html(host: &str, base_url: &str, auth_key: &str, sub_pat
             <div class="info-item"><span>主机地址</span><span>{host_h}</span></div>
         </div>
         <div class="footer">
-            <a href="https://check-{pry_key}.ssss.nyc.mn/" target="_blank">{pry_title} 检测服务</a>
             <a href="https://{t_me}/+ZkPBTtzUdfE1MmM1" target="_blank">{tg} 交流群</a>
         </div>
     </div>
