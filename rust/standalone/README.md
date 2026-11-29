@@ -22,6 +22,7 @@ rust/standalone/
 ├── service.bat            # Windows 一键启动/停止/重启/状态/日志批处理脚本
 └── src/
     ├── main.rs            # HTTP/1.1 + WebSocket 服务端、守护进程命令（start/stop/restart/status）与测试
+    ├── logger.rs          # 实时控制台日志与日志开关（off / info / debug）
     ├── config.rs          # 默认常量、环境变量与命令行覆盖解析
     ├── crypto.rs          # SHA-224/256、HMAC、恒定时间比较、同步 AES-256-CTR
     ├── parser.rs          # Base64 Early-Data/UUID/十六进制与主机校验工具
@@ -207,6 +208,9 @@ service.bat stop
 | `--password <PASS>` | `PASSWORD` / `PASSWD` | `123456` | 登录面板密码与 TRO 认证凭证 |
 | `--sub-path <PATH>` | `SUB_PATH` | `link`（解析为 `UUID`） | 自定义订阅路径前缀 |
 | `--secret <HEX>` | `SECRET` | 复用 `UUID` | TG Web 桥接 HMAC/密钥派生凭证 |
+| `--log <MODE>` | `LOG` / `LOG_LEVEL` | `on`（`info`） | 实时日志开关：`off`（关闭）/ `on`、`info`（标准）/ `debug`（详细） |
+| `--no-log`, `--quiet` | — | — | 快捷关闭所有运行时控制台日志（等同 `--log off`） |
+| `--debug`, `-v` | — | — | 快捷开启详细调试日志（等同 `--log debug`） |
 | `--pid-file <FILE>` | `PID_FILE` | `./cf-edge-standalone.pid` | 后台模式 PID 文件路径 |
 | `--log-file <FILE>` | `LOG_FILE` | `./cf-edge-standalone.log` | 后台模式标准输出/错误日志文件路径 |
 | `-h`, `--help` | — | — | 打印帮助信息 |
@@ -227,6 +231,7 @@ service.bat stop
 2. **推荐通过 Caddy / Nginx 绑定域名并启用 HTTPS（TLS）**：
    - TG Web 桥接页在浏览器侧依赖 `WebCrypto` 与同源 `wss://` 安全上下文，**必须通过不带端口的标准 HTTPS 域名（443 端口）访问**；
    - 若使用 Nginx 反向网关转发到本程序，务必透传原始 `Host` 请求头以及 WebSocket 所需的 `Upgrade` / `Connection: upgrade` 请求头（HTTP/1.1），否则 `/api/v1/ws` 握手或主机 HMAC 校验会失败；
+   - 可使用 `./cf-edge-standalone --debug` 前台运行，或在 `start` 后通过 `tail -f cf-edge-standalone.log` / `./service.sh logs` 实时查看 `[TG]` 日志，定位 `Bridge gate`、`Origin`、`/api/v1/ws`、`MTProto head` 或上游 `kws*.web.telegram.org` 连接错误；
    - 客户端若需开启 `wss` + TLS 节点连接，也需由前置网关（Caddy / Nginx / Cloudflare）终结 TLS 并转发到本地 `127.0.0.1:8080`。
 
 ### systemd 后台服务示例（Linux）

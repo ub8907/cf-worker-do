@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod logger;
 mod pages;
 mod parser;
 mod subscription;
@@ -28,11 +29,14 @@ use url::Url;
 
 use config::{resolve_config, AppConfig};
 use crypto::ct_eq_str;
+use logger::{
+    get_log_level, init_log_from_env, log_level_name, parse_log_level, set_log_level, LogLevel,
+};
 use pages::{render_bridge_page, render_dashboard_html, render_login_html};
 use parser::{base64_to_bytes_early_data, norm_hex};
 use subscription::build_subscription_b64;
 use telegram::{
-    check_seed, enc_frame, gate, mint_sess, mk_cfg, mk_seed, parse_lane_offer_header,
+    check_seed, enc_frame, gate_verbose, mint_sess, mk_cfg, mk_seed, parse_lane_offer_header,
     reserve_lease, run_tg_session, sig_check, token_from, validate_handshake, Lease, LeaseMap,
 };
 use tunnel::run_vls_session;
@@ -70,12 +74,38 @@ fn header_str<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
-fn extract_host(req: &Request<Incoming>) -> String {
-    header_str(req, "host")
+fn strip_default_port(h: &str) -> &str {
+    h.strip_suffix(":443")
+        .or_else(|| h.strip_suffix(":80"))
+        .unwrap_or(h)
+}
+
+fn is_local_bind_host(h: &str) -> bool {
+    let bare = h.split(':').next().unwrap_or(h);
+    matches!(bare, "127.0.0.1" | "localhost" | "0.0.0.0") || h.starts_with("[::1]")
+}
+
+fn pick_effective_host(raw_host: Option<&str>, xff_host: Option<&str>) -> String {
+    let raw = raw_host.map(str::trim).filter(|s| !s.is_empty());
+    let xff = xff_host
+        .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("localhost")
-        .to_string()
+        .filter(|s| !s.is_empty());
+    match (raw, xff) {
+        (Some(h), Some(xf)) if is_local_bind_host(h) && !is_local_bind_host(xf) => {
+            strip_default_port(xf).to_string()
+        }
+        (Some(h), _) => strip_default_port(h).to_string(),
+        (None, Some(xf)) => strip_default_port(xf).to_string(),
+        (None, None) => "localhost".to_string(),
+    }
+}
+
+fn extract_host(req: &Request<Incoming>) -> String {
+    pick_effective_host(
+        header_str(req, "host"),
+        header_str(req, "x-forwarded-host"),
+    )
 }
 
 fn build_request_url(req: &Request<Incoming>, host: &str) -> Option<Url> {
@@ -93,21 +123,26 @@ async fn handle_session(
     leases: &Arc<Mutex<LeaseMap>>,
 ) -> Response<BoxBody> {
     let Ok(cfg) = mk_cfg(Some(&config.secret), &config.main_id) else {
+        log_err!("TG", "mk_cfg failed in /api/v1/session (invalid SECRET/UUID)");
         return empty_resp(StatusCode::INTERNAL_SERVER_ERROR);
     };
 
     let method = req.method().clone();
     let auth = token_from(header_str(&req, "authorization"));
-    let is_octet = header_str(&req, "content-type")
-        .and_then(|ct| ct.split(';').next())
+    let content_type = header_str(&req, "content-type").unwrap_or("");
+    let is_octet = content_type
+        .split(';')
+        .next()
         .map(|s| s.trim().eq_ignore_ascii_case("application/octet-stream"))
         .unwrap_or(false);
 
     if method == Method::DELETE {
         let Some(token) = auth else {
+            log_warn!("TG", "DELETE /api/v1/session missing Bearer token");
             return empty_resp(StatusCode::NOT_FOUND);
         };
         if !sig_check(&token, &cfg.seed, "session") {
+            log_warn!("TG", "DELETE /api/v1/session invalid/expired token");
             return empty_resp(StatusCode::NOT_FOUND);
         }
         if let Ok(mut map) = leases.lock() {
@@ -115,36 +150,55 @@ async fn handle_session(
                 lease.deleted = true;
             } else if let Ok(mut lease) = Lease::from_token(&token) {
                 lease.deleted = true;
-                map.insert(token, lease);
+                map.insert(token.clone(), lease);
             }
         }
+        let prefix: String = token.chars().take(8).collect();
+        log_info!("TG", "Session deleted (token={prefix}...)");
         return empty_resp(StatusCode::NO_CONTENT);
     }
 
     if method != Method::POST || !is_octet {
+        log_warn!(
+            "TG",
+            "{method} /api/v1/session rejected (content-type='{content_type}')"
+        );
         return empty_resp(StatusCode::NOT_FOUND);
     }
     let Some(seed_token) = auth else {
+        log_warn!("TG", "POST /api/v1/session missing Authorization Bearer header");
         return empty_resp(StatusCode::NOT_FOUND);
     };
     if !check_seed(&seed_token, &cfg.seed) {
+        log_warn!("TG", "POST /api/v1/session invalid or expired bootstrap seed");
         return empty_resp(StatusCode::NOT_FOUND);
     }
 
     let Ok(collected) = req.into_body().collect().await else {
+        log_warn!("TG", "POST /api/v1/session failed reading request body");
         return empty_resp(StatusCode::NOT_FOUND);
     };
     let body = collected.to_bytes();
     if body.len() > 1024 || validate_handshake(&body).is_err() {
+        log_warn!(
+            "TG",
+            "POST /api/v1/session invalid handshake payload (len={})",
+            body.len()
+        );
         return empty_resp(StatusCode::NOT_FOUND);
     }
 
     let Ok(token) = mint_sess(&cfg.seed) else {
+        log_err!("TG", "POST /api/v1/session mint_sess failed");
         return empty_resp(StatusCode::INTERNAL_SERVER_ERROR);
     };
     let Ok(welcome) = enc_frame(0x11, 0, &[]) else {
+        log_err!("TG", "POST /api/v1/session enc_frame failed");
         return empty_resp(StatusCode::INTERNAL_SERVER_ERROR);
     };
+
+    let prefix: String = token.chars().take(8).collect();
+    log_info!("TG", "Session created (token={prefix}...)");
 
     Response::builder()
         .status(StatusCode::OK)
@@ -160,8 +214,15 @@ async fn handle_request(
     req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<BoxBody>, hyper::Error> {
+    let raw_host = header_str(&req, "host").map(str::to_string);
+    let xff_host = header_str(&req, "x-forwarded-host").map(str::to_string);
     let host = extract_host(&req);
     let Some(url) = build_request_url(&req, &host) else {
+        log_warn!(
+            "HTTP",
+            "Invalid request URL (host='{host}', uri='{}')",
+            req.uri()
+        );
         return Ok(empty_resp(StatusCode::BAD_REQUEST));
     };
     let pathname = url.path().to_string();
@@ -171,6 +232,7 @@ async fn handle_request(
         .unwrap_or(false);
 
     if pathname == "/health" {
+        log_debug!("HTTP", "GET /health -> 200");
         return Ok(text_resp(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -184,31 +246,61 @@ async fn handle_request(
         return Ok(handle_session(req, &config, &state.leases).await);
     }
 
+    if pathname == "/api/v1/ws" && !is_ws {
+        log_warn!(
+            "TG",
+            "{} /api/v1/ws without Upgrade: websocket (upgrade={:?}, connection={:?}, host={:?}) -> reverse gateway likely stripped WebSocket headers",
+            req.method(),
+            header_str(&req, "upgrade"),
+            header_str(&req, "connection"),
+            raw_host
+        );
+    }
+
     if is_ws {
         let Some(ws_key) = header_str(&req, "sec-websocket-key").map(str::to_string) else {
+            log_warn!("WS", "{pathname} missing Sec-WebSocket-Key header");
             return Ok(empty_resp(StatusCode::BAD_REQUEST));
         };
         let accept_key = derive_accept_key(ws_key.as_bytes());
 
         if pathname == "/api/v1/ws" {
             if req.method() != Method::GET {
+                log_warn!("TG", "/api/v1/ws rejected non-GET method {}", req.method());
                 return Ok(empty_resp(StatusCode::NOT_FOUND));
             }
             if let Some(origin) = header_str(&req, "origin") {
                 let https_origin = format!("https://{host}");
                 let http_origin = format!("http://{host}");
-                if origin != https_origin && origin != http_origin {
+                if !origin.eq_ignore_ascii_case(&https_origin)
+                    && !origin.eq_ignore_ascii_case(&http_origin)
+                {
+                    log_warn!(
+                        "TG",
+                        "/api/v1/ws Origin mismatch: origin='{origin}', expected '{https_origin}' (raw_host={raw_host:?}, xff_host={xff_host:?})"
+                    );
                     return Ok(empty_resp(StatusCode::NOT_FOUND));
                 }
             }
             let Ok(cfg) = mk_cfg(Some(&config.secret), &config.main_id) else {
+                log_err!("TG", "/api/v1/ws mk_cfg failed (invalid SECRET/UUID)");
                 return Ok(empty_resp(StatusCode::INTERNAL_SERVER_ERROR));
             };
-            let Some(offer) = parse_lane_offer_header(header_str(&req, "sec-websocket-protocol"))
-            else {
+            let raw_proto = header_str(&req, "sec-websocket-protocol");
+            let Some(offer) = parse_lane_offer_header(raw_proto) else {
+                log_warn!(
+                    "TG",
+                    "/api/v1/ws invalid Sec-WebSocket-Protocol: {raw_proto:?}"
+                );
                 return Ok(empty_resp(StatusCode::NOT_FOUND));
             };
             if let Err(code) = reserve_lease(&cfg, &offer, &state.leases) {
+                let tok_p: String = offer.token.chars().take(8).collect();
+                log_warn!(
+                    "TG",
+                    "/api/v1/ws reserve_lease rejected HTTP {code} (lane={}, token={tok_p}...)",
+                    offer.lane_id
+                );
                 return Ok(empty_resp(
                     StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT),
                 ));
@@ -219,16 +311,33 @@ async fn handle_request(
             let lane_id = offer.lane_id;
             let leases = state.leases.clone();
             let skey = cfg.key;
+            let tok_p: String = token.chars().take(8).collect();
+            log_info!(
+                "TG",
+                "GET /api/v1/ws -> 101 Switching Protocols (lane={lane_id}, token={tok_p}..., host='{host}')"
+            );
 
             tokio::spawn(async move {
-                if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                    let ws =
-                        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                            .await;
-                    run_tg_session(ws, skey, lane_id, token, leases).await;
-                } else if let Ok(mut map) = leases.lock() {
-                    if let Some(l) = map.get_mut(&token) {
-                        l.active.remove(&lane_id);
+                match hyper::upgrade::on(req).await {
+                    Ok(upgraded) => {
+                        let ws = WebSocketStream::from_raw_socket(
+                            TokioIo::new(upgraded),
+                            Role::Server,
+                            None,
+                        )
+                        .await;
+                        run_tg_session(ws, skey, lane_id, token, leases).await;
+                    }
+                    Err(e) => {
+                        log_err!(
+                            "TG",
+                            "/api/v1/ws hyper upgrade failed (lane={lane_id}, token={tok_p}...): {e}"
+                        );
+                        if let Ok(mut map) = leases.lock() {
+                            if let Some(l) = map.get_mut(&token) {
+                                l.active.remove(&lane_id);
+                            }
+                        }
                     }
                 }
             });
@@ -248,13 +357,26 @@ async fn handle_request(
             .unwrap_or("")
             .to_string();
         let early_bytes = base64_to_bytes_early_data(&early_header).ok().flatten();
+        log_info!(
+            "WS",
+            "Tunnel WS upgrade path='{pathname}' host='{host}' (early_data={})",
+            early_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+        );
 
         tokio::spawn(async move {
-            if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                let ws =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                        .await;
-                run_vls_session(ws, early_bytes, config).await;
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    let ws = WebSocketStream::from_raw_socket(
+                        TokioIo::new(upgraded),
+                        Role::Server,
+                        None,
+                    )
+                    .await;
+                    run_vls_session(ws, early_bytes, config).await;
+                }
+                Err(e) => {
+                    log_err!("WS", "Tunnel hyper upgrade failed on '{pathname}': {e}");
+                }
             }
         });
 
@@ -269,21 +391,42 @@ async fn handle_request(
 
     if req.method() == Method::GET {
         if pathname == "/" {
-            if let Ok(cfg) = mk_cfg(Some(&config.secret), &config.main_id) {
-                if let Some(valid_h) = gate(&url, &cfg.skey) {
-                    if let Ok(seed) = mk_seed(&cfg.seed) {
-                        let (body, csp) = render_bridge_page(&valid_h, &seed);
-                        return Ok(Response::builder()
-                            .status(StatusCode::OK)
-                            .header("Content-Type", "text/html; charset=utf-8")
-                            .header("Content-Security-Policy", csp)
-                            .header("Cache-Control", "no-store")
-                            .header("Referrer-Policy", "no-referrer")
-                            .header("X-Content-Type-Options", "nosniff")
-                            .body(Full::new(Bytes::from(body)))
-                            .unwrap());
+            let has_bridge = url
+                .query()
+                .map(|q| q.starts_with("bridge=") || q.contains("bridge="))
+                .unwrap_or(false);
+            match mk_cfg(Some(&config.secret), &config.main_id) {
+                Ok(cfg) => match gate_verbose(&url, &cfg.skey) {
+                    Ok(valid_h) => {
+                        log_info!(
+                            "TG",
+                            "Bridge gate PASSED for host='{valid_h}' (raw_host={raw_host:?}, xff_host={xff_host:?})"
+                        );
+                        if let Ok(seed) = mk_seed(&cfg.seed) {
+                            let (body, csp) = render_bridge_page(&valid_h, &seed);
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "text/html; charset=utf-8")
+                                .header("Content-Security-Policy", csp)
+                                .header("Cache-Control", "no-store")
+                                .header("Referrer-Policy", "no-referrer")
+                                .header("X-Content-Type-Options", "nosniff")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
                     }
+                    Err(reason) if has_bridge => {
+                        log_warn!(
+                            "TG",
+                            "Bridge gate REJECTED: {reason} (raw_host={raw_host:?}, xff_host={xff_host:?})"
+                        );
+                    }
+                    Err(_) => {}
+                },
+                Err(e) if has_bridge => {
+                    log_err!("TG", "Bridge gate mk_cfg error: {e}");
                 }
+                Err(_) => {}
             }
 
             let provided_pwd = url
@@ -293,12 +436,14 @@ async fn handle_request(
             if let Some(pwd) = provided_pwd {
                 if !pwd.is_empty() {
                     if ct_eq_str(&pwd, &config.password) {
+                        log_info!("HTTP", "Dashboard login OK host='{host}'");
                         let base_url = format!("https://{host}");
                         let auth_key = norm_hex(&config.secret);
                         let html =
                             render_dashboard_html(&host, &base_url, &auth_key, &config.sub_path);
                         return Ok(text_resp(StatusCode::OK, "text/html; charset=utf-8", html));
                     }
+                    log_warn!("HTTP", "Dashboard login FAILED (wrong password) host='{host}'");
                     return Ok(text_resp(
                         StatusCode::OK,
                         "text/html; charset=utf-8",
@@ -306,6 +451,7 @@ async fn handle_request(
                     ));
                 }
             }
+            log_debug!("HTTP", "GET / (login page) host='{host}'");
             return Ok(text_resp(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -317,10 +463,12 @@ async fn handle_request(
         if pathname.to_ascii_lowercase().contains(&sub_needle) {
             let domain = url.host_str().unwrap_or("localhost");
             let sub = build_subscription_b64(&config, domain);
+            log_info!("HTTP", "GET {pathname} (subscription) domain='{domain}'");
             return Ok(text_resp(StatusCode::OK, "text/plain; charset=utf-8", sub));
         }
     }
 
+    log_debug!("HTTP", "{} {pathname} host='{host}' -> 404", req.method());
     Ok(empty_resp(StatusCode::NOT_FOUND))
 }
 
@@ -344,6 +492,7 @@ struct CliOptions {
     secret: Option<String>,
     pid_file: PathBuf,
     log_file: PathBuf,
+    log_level: Option<LogLevel>,
     daemon_child: bool,
 }
 
@@ -413,6 +562,7 @@ where
         secret: None,
         pid_file: default_pid_file(),
         log_file: default_log_file(),
+        log_level: None,
         daemon_child: false,
     };
 
@@ -429,6 +579,12 @@ where
             "--secret" => opts.secret = Some(next_flag_val(&mut iter, "--secret")?),
             "--pid-file" => opts.pid_file = PathBuf::from(next_flag_val(&mut iter, "--pid-file")?),
             "--log-file" => opts.log_file = PathBuf::from(next_flag_val(&mut iter, "--log-file")?),
+            "--log" => {
+                let raw = next_flag_val(&mut iter, "--log")?;
+                opts.log_level = Some(parse_log_level(&raw)?);
+            }
+            "--no-log" | "--quiet" => opts.log_level = Some(LogLevel::Off),
+            "--debug" | "-v" => opts.log_level = Some(LogLevel::Debug),
             "--daemon-child" => opts.daemon_child = true,
             other => return Err(format!("Unknown argument: {other}")),
         }
@@ -453,6 +609,9 @@ fn print_help() {
          --password <PASS>      Panel & TRO password (default: 123456, env: PASSWORD)\n  \
          --sub-path <PATH>      Subscription path (default: UUID, env: SUB_PATH)\n  \
          --secret <HEX>         TG Web bridge secret (default: UUID, env: SECRET)\n  \
+         --log <MODE>           Real-time log switch: off | on | info | debug (default: on, env: LOG)\n  \
+         --no-log, --quiet      Disable runtime console logs\n  \
+         --debug, -v            Enable verbose debug logs\n  \
          --pid-file <FILE>      PID file path (default: ./cf-edge-standalone.pid, env: PID_FILE)\n  \
          --log-file <FILE>      Log file path for start (default: ./cf-edge-standalone.log, env: LOG_FILE)\n  \
          -h, --help             Show this help message"
@@ -655,6 +814,9 @@ fn spawn_detached_child(opts: &CliOptions) -> Result<std::process::Child, String
     if let Some(v) = &opts.secret {
         cmd.arg("--secret").arg(v);
     }
+    if let Some(lvl) = opts.log_level {
+        cmd.arg("--log").arg(log_level_name(lvl));
+    }
     cmd.arg("--pid-file").arg(&opts.pid_file);
     cmd.arg("--log-file").arg(&opts.log_file);
 
@@ -764,6 +926,10 @@ fn cmd_status(pid_file: &Path) -> bool {
 
 fn run_server(opts: CliOptions) {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    init_log_from_env();
+    if let Some(lvl) = opts.log_level {
+        set_log_level(lvl);
+    }
     let (listen, overrides) = build_overrides(&opts);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -801,6 +967,7 @@ fn run_server(opts: CliOptions) {
         let listener = match TcpListener::bind(&listen).await {
             Ok(l) => l,
             Err(e) => {
+                log_err!("SYS", "Failed to bind {listen}: {e}");
                 eprintln!("Failed to bind {listen}: {e}");
                 if opts.daemon_child {
                     remove_pid_if_matches(&opts.pid_file, std::process::id());
@@ -809,8 +976,15 @@ fn run_server(opts: CliOptions) {
             }
         };
 
-        println!("Rust standalone server listening on http://{listen}");
-        println!("Subscription path: /{}", cfg_preview.sub_path);
+        let secret_hex = norm_hex(&cfg_preview.secret);
+        let secret_prefix: String = secret_hex.chars().take(6).collect();
+        log_info!(
+            "SYS",
+            "Server listening on http://{listen} (log={}, sub='/{}', secret={secret_prefix}...[len={}])",
+            log_level_name(get_log_level()),
+            cfg_preview.sub_path,
+            secret_hex.len()
+        );
 
         let shutdown_signal = async move {
             #[cfg(unix)]
@@ -1235,5 +1409,29 @@ mod tests {
 
         remove_pid_if_matches(&pid_path, std::process::id());
         assert!(!pid_path.exists());
+    }
+
+    #[test]
+    fn test_log_flags_and_host_extraction() {
+        let off_opts = parse_cli_args(["--no-log"].into_iter().map(String::from)).unwrap();
+        assert_eq!(off_opts.log_level, Some(LogLevel::Off));
+
+        let dbg_opts =
+            parse_cli_args(["start", "--log", "debug"].into_iter().map(String::from)).unwrap();
+        assert_eq!(dbg_opts.command, CliCommand::Start);
+        assert_eq!(dbg_opts.log_level, Some(LogLevel::Debug));
+
+        assert_eq!(
+            pick_effective_host(Some("tg.example.com:443"), None),
+            "tg.example.com"
+        );
+        assert_eq!(
+            pick_effective_host(Some("127.0.0.1:25679"), Some("tg.example.com")),
+            "tg.example.com"
+        );
+        assert_eq!(
+            pick_effective_host(Some("1.2.3.4:8080"), None),
+            "1.2.3.4:8080"
+        );
     }
 }

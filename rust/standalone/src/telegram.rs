@@ -102,28 +102,40 @@ pub fn mk_cap(skey: &str, host: &str) -> Result<String, &'static str> {
     Ok(b64_url_encode(&sig))
 }
 
-pub fn gate(url: &Url, skey: &str) -> Option<String> {
+pub fn gate_verbose(url: &Url, skey: &str) -> Result<String, String> {
     if url.path() != "/" {
-        return None;
+        return Err(format!("path is '{}' (expected '/')", url.path()));
     }
-    let query = url.query()?;
-    if query.len() != 50 {
-        return None;
+    let query = url.query().ok_or_else(|| "missing query string".to_string())?;
+    let cand = query
+        .strip_prefix("bridge=")
+        .ok_or_else(|| "query does not start with bridge=".to_string())?;
+    if cand.len() != 43 {
+        return Err(format!(
+            "bridge token len={} (expected 43, raw query len={})",
+            cand.len(),
+            query.len()
+        ));
     }
-    let cand = query.strip_prefix("bridge=")?;
-    if cand.len() != 43
-        || !cand
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    if !cand
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return None;
+        return Err("bridge token contains non-base64url characters".to_string());
     }
-    let host = valid_host(url.host_str()?).ok()?;
-    let want = mk_cap(skey, &host).ok()?;
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| "missing host in request URL".to_string())?;
+    let host = valid_host(raw_host).map_err(|_| {
+        format!("host '{raw_host}' rejected (must be domain without port; check reverse gateway Host header)")
+    })?;
+    let want = mk_cap(skey, &host).map_err(|e| format!("mk_cap failed: {e}"))?;
     if ct_eq_str(cand, &want) {
-        Some(host)
+        Ok(host)
     } else {
-        None
+        Err(format!(
+            "bridge HMAC mismatch for host='{host}' (verify gateway Host header matches client domain and server SECRET/UUID matches link secret)"
+        ))
     }
 }
 
@@ -520,9 +532,11 @@ async fn connect_upstream_tg(
         format!("kws{dc}{}.{tg_domain}", if media { "" } else { "-1" }),
     ];
 
+    let mut last_err = String::from("no endpoints attempted");
     for host in hosts {
         let uri = format!("wss://{host}/apiws");
-        let Ok(req) = hyper::Request::builder()
+        crate::log_info!("TG", "Dialing upstream DC{dc} (media={media}): {uri}");
+        let req = match hyper::Request::builder()
             .method("GET")
             .uri(&uri)
             .header("Host", &host)
@@ -532,28 +546,54 @@ async fn connect_upstream_tg(
             .header("Sec-WebSocket-Key", generate_key())
             .header("Sec-WebSocket-Protocol", "binary")
             .body(())
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("request build error for {host}: {e}");
+                crate::log_warn!("TG", "{last_err}");
+                continue;
+            }
         };
 
-        let Ok(Ok((ws_stream, _))) = timeout(
+        let (ws_stream, resp) = match timeout(
             Duration::from_millis(TG_LIMITS.upstream_timeout_ms),
             tokio_tungstenite::connect_async(req),
         )
         .await
-        else {
-            continue;
+        {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                last_err = format!("{uri} connect error: {e}");
+                crate::log_warn!("TG", "{last_err}");
+                continue;
+            }
+            Err(_) => {
+                last_err = format!(
+                    "{uri} timed out after {}ms",
+                    TG_LIMITS.upstream_timeout_ms
+                );
+                crate::log_warn!("TG", "{last_err}");
+                continue;
+            }
         };
+
+        crate::log_info!(
+            "TG",
+            "Upstream {uri} connected (HTTP {})",
+            resp.status()
+        );
 
         let (mut sink, mut stream) = ws_stream.split();
         let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let (dn_tx, dn_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
 
+        let host_up = host.clone();
         tokio::spawn(async move {
             while let Some(item) = up_rx.recv().await {
                 match item {
                     Some(bytes) => {
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        if let Err(e) = sink.send(Message::Binary(bytes.into())).await {
+                            crate::log_warn!("TG", "Upstream {host_up} write error: {e}");
                             break;
                         }
                     }
@@ -565,25 +605,34 @@ async fn connect_upstream_tg(
             }
         });
 
+        let host_dn = host.clone();
         tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                match msg {
-                    Message::Binary(b) => {
+            while let Some(msg_res) = stream.next().await {
+                match msg_res {
+                    Ok(Message::Binary(b)) => {
                         if !b.is_empty() && dn_tx.send(Some(b.to_vec())).is_err() {
                             break;
                         }
                     }
-                    Message::Close(_) => break,
-                    _ => {}
+                    Ok(Message::Close(frame)) => {
+                        crate::log_info!("TG", "Upstream {host_dn} closed connection: {frame:?}");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        crate::log_warn!("TG", "Upstream {host_dn} read error: {e}");
+                        break;
+                    }
                 }
             }
+            crate::log_debug!("TG", "Upstream {host_dn} downlink loop exited");
             let _ = dn_tx.send(None);
         });
 
         return Ok((up_tx, dn_rx));
     }
 
-    Err("All upstream TG endpoints failed".to_string())
+    Err(format!("All upstream TG endpoints failed ({last_err})"))
 }
 
 pub enum WsOutMsg {
@@ -633,6 +682,11 @@ fn spawn_encrypted_stream(
                     }
                 }
                 _ => {
+                    crate::log_warn!(
+                        "TG",
+                        "stream={stream_id} closed before 64-byte MTProto head (got {} bytes)",
+                        head.len()
+                    );
                     while let Some((_, ack)) = pending.pop_front() {
                         let _ = ack.send(false);
                     }
@@ -655,29 +709,52 @@ fn spawn_encrypted_stream(
             Ok((in_dec, in_enc, up_wire, up_enc, up_dec, mode, target, media))
         };
 
-        let Ok((mut in_dec, mut in_enc, up_wire, mut up_enc, mut up_dec, mode, target, media)) =
-            init_ciphers()
-        else {
-            while let Some((_, ack)) = pending.pop_front() {
-                let _ = ack.send(false);
-            }
-            if let Ok(mut g) = inner.lock() {
-                let _ = g.end_stream(stream_id, true);
-            }
-            return;
-        };
+        let (mut in_dec, mut in_enc, up_wire, mut up_enc, mut up_dec, mode, target, media) =
+            match init_ciphers() {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::log_err!(
+                        "TG",
+                        "stream={stream_id} MTProto head decrypt/parse failed: {e} (check if client SECRET matches server SECRET/UUID)"
+                    );
+                    while let Some((_, ack)) = pending.pop_front() {
+                        let _ = ack.send(false);
+                    }
+                    if let Ok(mut g) = inner.lock() {
+                        let _ = g.end_stream(stream_id, true);
+                    }
+                    return;
+                }
+            };
 
-        let Ok((up_tx, mut dn_rx)) = connect_upstream_tg(target, media).await else {
-            while let Some((_, ack)) = pending.pop_front() {
-                let _ = ack.send(false);
+        crate::log_info!(
+            "TG",
+            "stream={stream_id} head OK -> target=DC{} media={} mode=0x{:02x}",
+            target + 1,
+            media,
+            mode
+        );
+
+        let (up_tx, mut dn_rx) = match connect_upstream_tg(target, media).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_err!(
+                    "TG",
+                    "stream={stream_id} upstream DC{} failed: {e}",
+                    target + 1
+                );
+                while let Some((_, ack)) = pending.pop_front() {
+                    let _ = ack.send(false);
+                }
+                if let Ok(mut g) = inner.lock() {
+                    let _ = g.end_stream(stream_id, true);
+                }
+                return;
             }
-            if let Ok(mut g) = inner.lock() {
-                let _ = g.end_stream(stream_id, true);
-            }
-            return;
         };
 
         if up_tx.send(Some(up_wire.to_vec())).is_err() {
+            crate::log_warn!("TG", "stream={stream_id} failed queuing initial head to upstream");
             return;
         }
 
@@ -786,9 +863,13 @@ fn spawn_encrypted_stream(
 
         let mut process = |chunk: Vec<u8>, ack: oneshot::Sender<bool>| -> bool {
             let plain = in_dec.crypt_vec(&chunk);
-            let Ok(pkts) = pkt_buf.push(&plain) else {
-                let _ = ack.send(false);
-                return false;
+            let pkts = match pkt_buf.push(&plain) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::log_err!("TG", "stream={stream_id} packet buffer error: {e}");
+                    let _ = ack.send(false);
+                    return false;
+                }
             };
             if !pkts.is_empty() {
                 let total_len: usize = pkts.iter().map(|p| p.len()).sum();
@@ -1180,14 +1261,23 @@ pub async fn run_tg_session<S>(
         + Send
         + 'static,
 {
+    let tok_prefix: String = token.chars().take(8).collect();
+    crate::log_info!(
+        "TG",
+        "WS lane started (lane={sid}, mux={}, token={tok_prefix}...)",
+        sid == 0
+    );
+
     let (mut sink, mut stream) = ws_stream.split();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsOutMsg>();
 
+    let tok_send = tok_prefix.clone();
     tokio::spawn(async move {
         while let Some(msg) = ws_rx.recv().await {
             match msg {
                 WsOutMsg::Binary(b) => {
-                    if sink.send(Message::Binary(b.into())).await.is_err() {
+                    if let Err(e) = sink.send(Message::Binary(b.into())).await {
+                        crate::log_warn!("TG", "WS lane={sid} token={tok_send}... send error: {e}");
                         break;
                     }
                 }
@@ -1215,16 +1305,42 @@ pub async fn run_tg_session<S>(
     while let Some(msg_res) = stream.next().await {
         match msg_res {
             Ok(Message::Binary(b)) => {
-                if SessionInner::on_binary_message(&inner, &b).is_err() {
+                crate::log_debug!("TG", "WS lane={sid} recv binary {} bytes", b.len());
+                if let Err(e) = SessionInner::on_binary_message(&inner, &b) {
+                    crate::log_warn!(
+                        "TG",
+                        "WS lane={sid} token={tok_prefix}... frame rejected: {e}"
+                    );
                     break;
                 }
             }
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
-            _ => break,
+            Ok(Message::Close(f)) => {
+                crate::log_info!(
+                    "TG",
+                    "WS lane={sid} token={tok_prefix}... client closed: {f:?}"
+                );
+                break;
+            }
+            Ok(other) => {
+                crate::log_warn!(
+                    "TG",
+                    "WS lane={sid} token={tok_prefix}... unexpected WS msg: {other:?}"
+                );
+                break;
+            }
+            Err(e) => {
+                crate::log_warn!(
+                    "TG",
+                    "WS lane={sid} token={tok_prefix}... client read error: {e}"
+                );
+                break;
+            }
         }
     }
 
     if let Ok(mut g) = inner.lock() {
         g.close();
     };
+    crate::log_info!("TG", "WS lane ended (lane={sid}, token={tok_prefix}...)");
 }

@@ -298,7 +298,11 @@ async fn forward_data_tcp(
     resp_header: Option<Vec<u8>>,
     handle: TcpHandle,
 ) -> Result<(), String> {
-    let mut sock = connect_tcp_host(&host, port).await?;
+    crate::log_info!("TUNNEL", "Dialing TCP {host}:{port}");
+    let mut sock = connect_tcp_host(&host, port).await.map_err(|e| {
+        crate::log_warn!("TUNNEL", "{e}");
+        e
+    })?;
     if !raw_data.is_empty() {
         sock.write_all(&raw_data)
             .await
@@ -693,6 +697,7 @@ impl MuxHandler {
                 );
             }
 
+            crate::log_debug!("MUX", "sid={sid} dial TCP {hostname}:{port}");
             let inner_arc = self.inner.clone();
             tokio::spawn(async move {
                 let sock_res = match connect_tcp_host(&hostname, port).await {
@@ -713,7 +718,8 @@ impl MuxHandler {
                     Ok(sock) => {
                         MuxInner::attach_tcp(&inner_arc, sid, sock, closed_flag);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        crate::log_warn!("MUX", "sid={sid} connect {hostname}:{port} failed: {e}");
                         if let Ok(mut g) = inner_arc.lock() {
                             g.terminate(sid, true, true);
                         }
@@ -910,8 +916,14 @@ pub async fn run_vls_session<S>(
         .await
     }
 
+    crate::log_debug!(
+        "TUNNEL",
+        "WS tunnel opened (early_bytes={})",
+        early_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+    );
+
     if let Some(bytes) = early_bytes.filter(|b| !b.is_empty()) {
-        if process_chunk(
+        if let Err(e) = process_chunk(
             bytes,
             &ws_tx,
             &remote_handle,
@@ -920,8 +932,8 @@ pub async fn run_vls_session<S>(
             &mut is_dns_query,
         )
         .await
-        .is_err()
         {
+            crate::log_warn!("TUNNEL", "WS early-data rejected: {e}");
             if let Some(m) = mux_handler.take() {
                 m.close();
             }
@@ -934,7 +946,7 @@ pub async fn run_vls_session<S>(
     while let Some(msg_res) = stream.next().await {
         match msg_res {
             Ok(Message::Binary(b)) => {
-                if process_chunk(
+                if let Err(e) = process_chunk(
                     b.to_vec(),
                     &ws_tx,
                     &remote_handle,
@@ -943,13 +955,18 @@ pub async fn run_vls_session<S>(
                     &mut is_dns_query,
                 )
                 .await
-                .is_err()
                 {
+                    crate::log_warn!("TUNNEL", "WS tunnel error: {e}");
                     break;
                 }
             }
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
-            _ => break,
+            Ok(Message::Close(_)) => break,
+            Ok(_) => break,
+            Err(e) => {
+                crate::log_debug!("TUNNEL", "WS tunnel read error: {e}");
+                break;
+            }
         }
     }
 
@@ -958,4 +975,5 @@ pub async fn run_vls_session<S>(
     }
     remote_handle.close();
     let _ = ws_tx.send(WsOut::Close);
+    crate::log_debug!("TUNNEL", "WS tunnel closed");
 }
