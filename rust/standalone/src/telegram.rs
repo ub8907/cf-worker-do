@@ -93,12 +93,10 @@ pub fn mk_cfg(secret: Option<&str>, fallback_main_id: &str) -> Result<TgCfg, &'s
 
 pub fn mk_cap(skey: &str, host: &str) -> Result<String, &'static str> {
     let key_bytes = key_from(skey, true)?;
-    let bridge_label = format!("bridge:{}", skey.trim().to_ascii_lowercase());
-    let derived_key = hmac_sha256(&key_bytes, bridge_label.as_bytes())?;
     let prefix = join_parts(&["tdesktop-web-pr", "oxy-bridge-v1\n"]);
     let normalized_host = valid_host(host)?;
     let msg = format!("{prefix}{normalized_host}");
-    let sig = hmac_sha256(&derived_key, msg.as_bytes())?;
+    let sig = hmac_sha256(&key_bytes, msg.as_bytes())?;
     Ok(b64_url_encode(&sig))
 }
 

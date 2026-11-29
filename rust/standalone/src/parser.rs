@@ -25,6 +25,30 @@ pub fn valid_host(v: &str) -> Result<String, &'static str> {
     Ok(host)
 }
 
+pub fn normalize_domain(raw: &str) -> Result<String, &'static str> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("Empty domain");
+    }
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if let Some((before_path, _)) = s.split_once('/') {
+        s = before_path.to_string();
+    }
+    if let Some((before_query, _)) = s.split_once('?') {
+        s = before_query.to_string();
+    }
+    let stripped = s
+        .strip_suffix(":443")
+        .or_else(|| s.strip_suffix(":80"))
+        .unwrap_or(&s);
+    valid_host(stripped)
+}
+
 pub fn norm_hex(v: &str) -> String {
     let trimmed = v.trim().to_ascii_lowercase();
     let b = trimmed.as_bytes();

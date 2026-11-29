@@ -136,6 +136,7 @@ cargo build --target x86_64-pc-windows-gnu --release
 ```bash
 ./cf-edge-standalone \
   --listen 0.0.0.0:8080 \
+  --domain "your.domain.com" \
   --uuid "f0ebd662-288e-42cd-b679-87c4b4f587e4" \
   --password "你的强密码"
 ```
@@ -204,6 +205,7 @@ service.bat stop
 | 参数 | 对应环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `--listen <ADDR:PORT>` | `LISTEN` / `PORT` | `0.0.0.0:8080` | 监听地址与端口（若仅设置 `PORT=3000` 则监听 `0.0.0.0:3000`） |
+| `--domain <HOST>` | `DOMAIN` / `CUSTOM_DOMAIN` | 自动识别请求 `Host` | 指定固定域名（用于订阅链接、控制面板与 TG Web 桥接校验，即使经由反代/IP 访问也可生效） |
 | `--uuid <UUID>` | `UUID` | 内置示例 UUID | VLS 主认证 UUID 与默认订阅路径 |
 | `--password <PASS>` | `PASSWORD` / `PASSWD` | `123456` | 登录面板密码与 TRO 认证凭证 |
 | `--sub-path <PATH>` | `SUB_PATH` | `link`（解析为 `UUID`） | 自定义订阅路径前缀 |
@@ -230,7 +232,7 @@ service.bat stop
    - `/health`、控制面板 `http://IP:端口/` 与订阅路径 `http://IP:端口/<UUID>` 可直接访问（注意：若直接以 `IP:端口` 打开控制面板，浏览器显示的 `https://` 链接需按需手动改为 `http://` 与明文端口）。
 2. **推荐通过 Caddy / Nginx 绑定域名并启用 HTTPS（TLS）**：
    - TG Web 桥接页在浏览器侧依赖 `WebCrypto` 与同源 `wss://` 安全上下文，**必须通过不带端口的标准 HTTPS 域名（443 端口）访问**；
-   - 若使用 Nginx 反向网关转发到本程序，务必透传原始 `Host` 请求头以及 WebSocket 所需的 `Upgrade` / `Connection: upgrade` 请求头（HTTP/1.1），否则 `/api/v1/ws` 握手或主机 HMAC 校验会失败；
+   - 若使用 Nginx 反向网关转发到本程序，务必透传原始 `Host` 请求头以及 WebSocket 所需的 `Upgrade` / `Connection: upgrade` 请求头（HTTP/1.1），同时不要全局注入 `X-Frame-Options: DENY/SAMEORIGIN`（以免拦截 TG Web 桥接页嵌入），否则 `/api/v1/ws` 握手、iframe 加载或主机 HMAC 校验会失败；
    - 可使用 `./cf-edge-standalone --debug` 前台运行，或在 `start` 后通过 `tail -f cf-edge-standalone.log` / `./service.sh logs` 实时查看 `[TG]` 日志，定位 `Bridge gate`、`Origin`、`/api/v1/ws`、`MTProto head` 或上游 `kws*.web.telegram.org` 连接错误；
    - 客户端若需开启 `wss` + TLS 节点连接，也需由前置网关（Caddy / Nginx / Cloudflare）终结 TLS 并转发到本地 `127.0.0.1:8080`。
 

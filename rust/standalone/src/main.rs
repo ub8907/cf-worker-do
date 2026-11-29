@@ -33,7 +33,7 @@ use logger::{
     get_log_level, init_log_from_env, log_level_name, parse_log_level, set_log_level, LogLevel,
 };
 use pages::{render_bridge_page, render_dashboard_html, render_login_html};
-use parser::{base64_to_bytes_early_data, norm_hex};
+use parser::{base64_to_bytes_early_data, norm_hex, normalize_domain};
 use subscription::build_subscription_b64;
 use telegram::{
     check_seed, enc_frame, gate_verbose, mint_sess, mk_cfg, mk_seed, parse_lane_offer_header,
@@ -85,7 +85,14 @@ fn is_local_bind_host(h: &str) -> bool {
     matches!(bare, "127.0.0.1" | "localhost" | "0.0.0.0") || h.starts_with("[::1]")
 }
 
-fn pick_effective_host(raw_host: Option<&str>, xff_host: Option<&str>) -> String {
+fn pick_effective_host(
+    configured_domain: Option<&str>,
+    raw_host: Option<&str>,
+    xff_host: Option<&str>,
+) -> String {
+    if let Some(domain) = configured_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        return domain.to_string();
+    }
     let raw = raw_host.map(str::trim).filter(|s| !s.is_empty());
     let xff = xff_host
         .and_then(|s| s.split(',').next())
@@ -101,8 +108,9 @@ fn pick_effective_host(raw_host: Option<&str>, xff_host: Option<&str>) -> String
     }
 }
 
-fn extract_host(req: &Request<Incoming>) -> String {
+fn extract_host(req: &Request<Incoming>, configured_domain: Option<&str>) -> String {
     pick_effective_host(
+        configured_domain,
         header_str(req, "host"),
         header_str(req, "x-forwarded-host"),
     )
@@ -214,9 +222,19 @@ async fn handle_request(
     req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<BoxBody>, hyper::Error> {
+    if req.uri().path() == "/health" {
+        log_debug!("HTTP", "GET /health -> 200");
+        return Ok(text_resp(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            r#"{"ok":true}"#,
+        ));
+    }
+
+    let config = state.current_config();
     let raw_host = header_str(&req, "host").map(str::to_string);
     let xff_host = header_str(&req, "x-forwarded-host").map(str::to_string);
-    let host = extract_host(&req);
+    let host = extract_host(&req, config.domain.as_deref());
     let Some(url) = build_request_url(&req, &host) else {
         log_warn!(
             "HTTP",
@@ -230,17 +248,6 @@ async fn handle_request(
     let is_ws = header_str(&req, "upgrade")
         .map(|v| v.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
-
-    if pathname == "/health" {
-        log_debug!("HTTP", "GET /health -> 200");
-        return Ok(text_resp(
-            StatusCode::OK,
-            "application/json; charset=utf-8",
-            r#"{"ok":true}"#,
-        ));
-    }
-
-    let config = state.current_config();
 
     if pathname == "/api/v1/session" {
         return Ok(handle_session(req, &config, &state.leases).await);
@@ -461,7 +468,10 @@ async fn handle_request(
 
         let sub_needle = format!("/{}", config.sub_path.to_ascii_lowercase());
         if pathname.to_ascii_lowercase().contains(&sub_needle) {
-            let domain = url.host_str().unwrap_or("localhost");
+            let domain = config
+                .domain
+                .as_deref()
+                .unwrap_or_else(|| url.host_str().unwrap_or("localhost"));
             let sub = build_subscription_b64(&config, domain);
             log_info!("HTTP", "GET {pathname} (subscription) domain='{domain}'");
             return Ok(text_resp(StatusCode::OK, "text/plain; charset=utf-8", sub));
@@ -486,6 +496,7 @@ enum CliCommand {
 struct CliOptions {
     command: CliCommand,
     listen: Option<String>,
+    domain: Option<String>,
     uuid: Option<String>,
     password: Option<String>,
     sub_path: Option<String>,
@@ -556,6 +567,7 @@ where
     let mut opts = CliOptions {
         command,
         listen: None,
+        domain: None,
         uuid: None,
         password: None,
         sub_path: None,
@@ -573,6 +585,13 @@ where
                 return Ok(opts);
             }
             "--listen" => opts.listen = Some(next_flag_val(&mut iter, "--listen")?),
+            "--domain" => {
+                let raw = next_flag_val(&mut iter, "--domain")?;
+                let norm = normalize_domain(&raw).map_err(|_| {
+                    format!("Invalid --domain '{raw}' (expected hostname like example.com without port)")
+                })?;
+                opts.domain = Some(norm);
+            }
             "--uuid" => opts.uuid = Some(next_flag_val(&mut iter, "--uuid")?),
             "--password" => opts.password = Some(next_flag_val(&mut iter, "--password")?),
             "--sub-path" => opts.sub_path = Some(next_flag_val(&mut iter, "--sub-path")?),
@@ -605,6 +624,7 @@ fn print_help() {
          status                 Show background service status\n\n\
          OPTIONS:\n  \
          --listen <ADDR:PORT>   Listen address (default: 0.0.0.0:8080, env: LISTEN or PORT)\n  \
+         --domain <HOST>        Bind/specify public domain for dashboard, sub & TG bridge (env: DOMAIN)\n  \
          --uuid <UUID>          Main UUID identifier (env: UUID)\n  \
          --password <PASS>      Panel & TRO password (default: 123456, env: PASSWORD)\n  \
          --sub-path <PATH>      Subscription path (default: UUID, env: SUB_PATH)\n  \
@@ -762,6 +782,9 @@ fn build_overrides(opts: &CliOptions) -> (String, HashMap<String, String>) {
     }
 
     let mut overrides = HashMap::new();
+    if let Some(v) = &opts.domain {
+        overrides.insert("DOMAIN".to_string(), v.clone());
+    }
     if let Some(v) = &opts.uuid {
         overrides.insert("UUID".to_string(), v.clone());
     }
@@ -801,6 +824,9 @@ fn spawn_detached_child(opts: &CliOptions) -> Result<std::process::Child, String
     cmd.arg("run").arg("--daemon-child");
     if let Some(v) = &opts.listen {
         cmd.arg("--listen").arg(v);
+    }
+    if let Some(v) = &opts.domain {
+        cmd.arg("--domain").arg(v);
     }
     if let Some(v) = &opts.uuid {
         cmd.arg("--uuid").arg(v);
@@ -878,9 +904,13 @@ fn cmd_start(opts: &CliOptions) -> Result<(), String> {
         }
     }
 
-    let (listen, _) = build_overrides(opts);
+    let (listen, overrides) = build_overrides(opts);
+    let cfg_preview = resolve_config(&overrides);
     println!("Started in background (PID: {pid})");
     println!("Listening on: http://{listen}");
+    if let Some(dom) = cfg_preview.domain {
+        println!("Specified domain: {dom}");
+    }
     println!("PID file: {}", opts.pid_file.display());
     println!("Log file: {}", opts.log_file.display());
     Ok(())
@@ -978,9 +1008,20 @@ fn run_server(opts: CliOptions) {
 
         let secret_hex = norm_hex(&cfg_preview.secret);
         let secret_prefix: String = secret_hex.chars().take(6).collect();
+        let domain_disp = cfg_preview.domain.as_deref().unwrap_or("auto");
+        if cfg_preview.domain.is_none() {
+            if let Ok(raw_env_dom) = std::env::var("DOMAIN") {
+                if !raw_env_dom.trim().is_empty() {
+                    log_warn!(
+                        "SYS",
+                        "Ignoring invalid DOMAIN env value '{raw_env_dom}' (expected hostname without port)"
+                    );
+                }
+            }
+        }
         log_info!(
             "SYS",
-            "Server listening on http://{listen} (log={}, sub='/{}', secret={secret_prefix}...[len={}])",
+            "Server listening on http://{listen} (domain={domain_disp}, log={}, sub='/{}', secret={secret_prefix}...[len={}])",
             log_level_name(get_log_level()),
             cfg_preview.sub_path,
             secret_hex.len()
@@ -1422,16 +1463,132 @@ mod tests {
         assert_eq!(dbg_opts.log_level, Some(LogLevel::Debug));
 
         assert_eq!(
-            pick_effective_host(Some("tg.example.com:443"), None),
+            pick_effective_host(None, Some("tg.example.com:443"), None),
             "tg.example.com"
         );
         assert_eq!(
-            pick_effective_host(Some("127.0.0.1:25679"), Some("tg.example.com")),
+            pick_effective_host(None, Some("127.0.0.1:25679"), Some("tg.example.com")),
             "tg.example.com"
         );
         assert_eq!(
-            pick_effective_host(Some("1.2.3.4:8080"), None),
+            pick_effective_host(Some("sfetrtrer.kdz.de5.net"), Some("127.0.0.1:25679"), None),
+            "sfetrtrer.kdz.de5.net"
+        );
+        assert_eq!(
+            pick_effective_host(None, Some("1.2.3.4:8080"), None),
             "1.2.3.4:8080"
         );
+    }
+
+    #[test]
+    fn test_custom_domain_normalization_and_cli() {
+        assert_eq!(
+            normalize_domain("https://SFETRTRER.KDZ.DE5.NET:443/sub").unwrap(),
+            "sfetrtrer.kdz.de5.net"
+        );
+        assert_eq!(
+            normalize_domain("http://tg.example.com:80").unwrap(),
+            "tg.example.com"
+        );
+        assert!(normalize_domain("localhost").is_err());
+        assert!(normalize_domain("tg.example.com:8080").is_err());
+
+        let opts = parse_cli_args(
+            [
+                "start",
+                "--domain",
+                "https://sfetrtrer.kdz.de5.net/",
+                "--uuid",
+                "f0ebd662-288e-12cd-b679-87c4b4f587e4",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(opts.domain.as_deref(), Some("sfetrtrer.kdz.de5.net"));
+
+        let (_, overrides) = build_overrides(&opts);
+        let cfg = resolve_config(&overrides);
+        assert_eq!(cfg.domain.as_deref(), Some("sfetrtrer.kdz.de5.net"));
+    }
+
+    #[tokio::test]
+    async fn test_custom_domain_applied_to_sub_dashboard_and_bridge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("DOMAIN".to_string(), "sfetrtrer.kdz.de5.net".to_string());
+        overrides.insert(
+            "UUID".to_string(),
+            "f0ebd662-288e-12cd-b679-87c4b4f587e4".to_string(),
+        );
+        let state = Arc::new(AppState {
+            overrides,
+            leases: Arc::new(Mutex::new(LeaseMap::new())),
+        });
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| handle_request(req, st.clone()));
+                    let _ = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let sub_req = format!(
+            "GET /f0ebd662-288e-12cd-b679-87c4b4f587e4 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        let (st, _, body) = raw_http(addr, &sub_req, &[]).await;
+        assert_eq!(st, 200);
+        let decoded = String::from_utf8(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.contains("sni=sfetrtrer.kdz.de5.net"));
+        assert!(decoded.contains("host=sfetrtrer.kdz.de5.net"));
+
+        let cap = mk_cap("f0ebd662288e12cdb67987c4b4f587e4", "sfetrtrer.kdz.de5.net").unwrap();
+        let bridge_req = format!(
+            "GET /?bridge={cap} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        let (st, _, bridge_body) = raw_http(addr, &bridge_req, &[]).await;
+        assert_eq!(st, 200);
+        let html = String::from_utf8(bridge_body).unwrap();
+        assert!(html.contains("\"https://sfetrtrer.kdz.de5.net\""));
+    }
+
+    #[test]
+    fn test_tg_bridge_cap_parity() {
+        let cfg = mk_cfg(None, "f0ebd662-288e-12cd-b679-87c4b4f587e4").unwrap();
+        assert_eq!(cfg.skey, "f0ebd662288e12cdb67987c4b4f587e4");
+        let cap1 = mk_cap("f0ebd662288e12cdb67987c4b4f587e4", "sfetrtrer.kdz.de5.net").unwrap();
+        assert_eq!(cap1, "ehBQ369Z3tWPR8GXFHseGhCNQz8qohlYgtr8OnB8uR4");
+
+        let cap2 = mk_cap("ddf0ebd662288e12cdb67987c4b4f587e4", "tg.example.com").unwrap();
+        assert_eq!(cap2, "uH8E99q8HX0GywywbBKd51BLI-LqO3T5TlCZhKP7WDY");
+
+        let cap3 = mk_cap("eef0ebd662288e12cdb67987c4b4f587e4", "tg.example.com").unwrap();
+        assert_eq!(cap3, "hoa8lzjmChi8sR8nccqc9umcYnitafv933vZeUWkbmk");
+
+        let url = Url::parse(&format!("https://sfetrtrer.kdz.de5.net/?bridge={cap1}")).unwrap();
+        assert_eq!(
+            telegram::gate_verbose(&url, &cfg.skey).unwrap(),
+            "sfetrtrer.kdz.de5.net"
+        );
+
+        let wrong_url =
+            Url::parse("https://sfetrtrer.kdz.de5.net/?bridge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .unwrap();
+        assert!(telegram::gate_verbose(&wrong_url, &cfg.skey).is_err());
     }
 }

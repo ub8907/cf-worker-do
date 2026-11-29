@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::parser::normalize_domain;
+
 pub const DEFAULT_PASSWORD: &str = "123456";
 pub const DEFAULT_MAIN_ID: &str = "f0ebd662-288e-42cd-b679-87c4b4f587e4";
 pub const DEFAULT_SUB_PATH: &str = "link";
@@ -114,6 +116,7 @@ pub struct AppConfig {
     pub ech_config: String,
     pub secret: String,
     pub cfip_raw: Option<String>,
+    pub domain: Option<String>,
 }
 
 pub fn parse_bool_str(val: Option<&str>, fallback: bool) -> bool {
@@ -194,6 +197,8 @@ pub fn resolve_config(overrides: &HashMap<String, String>) -> AppConfig {
         .unwrap_or_else(|| main_id.clone());
 
     let cfip_raw = get_var(&["CFIP", "cfip"]);
+    let domain = get_var(&["DOMAIN", "domain", "CUSTOM_DOMAIN"])
+        .and_then(|s| normalize_domain(&s).ok());
 
     AppConfig {
         main_id,
@@ -204,5 +209,6 @@ pub fn resolve_config(overrides: &HashMap<String, String>) -> AppConfig {
         ech_config,
         secret,
         cfip_raw,
+        domain,
     }
 }
