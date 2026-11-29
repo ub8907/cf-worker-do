@@ -1,8 +1,24 @@
+# Node / Build
 node_modules/
 build/
 dist/
 coverage/
+
+# Cloudflare Workers / Wrangler
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Rust / Standalone Native & WASM
+target/
+**/*.rs.bk
+*.pid
+rust/standalone/cf-edge-standalone
+rust/standalone/cf-edge-standalone.exe
+
+# OS / Logs / Env
 .DS_Store
+Thumbs.db
 *.log
 .env*
 !.env.example
