@@ -389,20 +389,16 @@ pub fn spawn_tg_session(
         on_close_called: false,
     }));
 
-    let mut events = match ws.events() {
-        Ok(ev) => ev,
-        Err(e) => {
-            inner.borrow_mut().close(1011, "events failed");
-            return Err(e);
-        }
-    };
-    if let Err(e) = ws.accept() {
-        drop(events);
-        inner.borrow_mut().close(1011, "accept failed");
-        return Err(e);
-    }
-
     wasm_bindgen_futures::spawn_local(async move {
+        let Ok(mut events) = ws.events() else {
+            inner.borrow_mut().close(1011, "events failed");
+            return;
+        };
+        if ws.accept().is_err() {
+            drop(events);
+            inner.borrow_mut().close(1011, "accept failed");
+            return;
+        }
 
         while let Some(ev) = events.next().await {
             match ev {
