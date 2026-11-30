@@ -162,7 +162,12 @@ async fn handle_session(
             }
         }
         let prefix: String = token.chars().take(8).collect();
-        log_info!("TG", "Session deleted (token={prefix}...)");
+        let reason = req
+            .uri()
+            .query()
+            .and_then(|q| q.strip_prefix("r="))
+            .unwrap_or("none");
+        log_info!("TG", "Session deleted (token={prefix}..., reason={reason})");
         return empty_resp(StatusCode::NO_CONTENT);
     }
 
@@ -272,6 +277,12 @@ async fn handle_request(
         let accept_key = derive_accept_key(ws_key.as_bytes());
 
         if pathname == "/api/v1/ws" {
+            log_debug!(
+                "TG",
+                "GET /api/v1/ws incoming (origin={:?}, proto={:?}, raw_host={raw_host:?})",
+                header_str(&req, "origin"),
+                header_str(&req, "sec-websocket-protocol")
+            );
             if req.method() != Method::GET {
                 log_warn!("TG", "/api/v1/ws rejected non-GET method {}", req.method());
                 return Ok(empty_resp(StatusCode::NOT_FOUND));

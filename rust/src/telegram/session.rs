@@ -145,6 +145,23 @@ impl SessionInner {
         let emit: EmitFn = Rc::new(move |bytes: Vec<u8>| {
             let inner = emit_rc.clone();
             Box::pin(async move {
+                struct YieldOnce(bool);
+                impl std::future::Future for YieldOnce {
+                    type Output = ();
+                    fn poll(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<()> {
+                        if self.0 {
+                            std::task::Poll::Ready(())
+                        } else {
+                            self.0 = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    }
+                }
+
                 let mut offset = 0usize;
                 while offset < bytes.len() {
                     let wake_opt = {
@@ -173,6 +190,8 @@ impl SessionInner {
                     };
                     if let Some(wake) = wake_opt {
                         wake.notified().await;
+                    } else if offset < bytes.len() {
+                        YieldOnce(false).await;
                     }
                 }
                 Ok(())
@@ -370,16 +389,20 @@ pub fn spawn_tg_session(
         on_close_called: false,
     }));
 
-    wasm_bindgen_futures::spawn_local(async move {
-        let Ok(mut events) = ws.events() else {
+    let mut events = match ws.events() {
+        Ok(ev) => ev,
+        Err(e) => {
             inner.borrow_mut().close(1011, "events failed");
-            return;
-        };
-        if ws.accept().is_err() {
-            drop(events);
-            inner.borrow_mut().close(1011, "accept failed");
-            return;
+            return Err(e);
         }
+    };
+    if let Err(e) = ws.accept() {
+        drop(events);
+        inner.borrow_mut().close(1011, "accept failed");
+        return Err(e);
+    }
+
+    wasm_bindgen_futures::spawn_local(async move {
 
         while let Some(ev) = events.next().await {
             match ev {
