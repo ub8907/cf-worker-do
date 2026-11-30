@@ -366,7 +366,6 @@ async fn handle_request(
                 .header("Upgrade", "websocket")
                 .header("Sec-WebSocket-Accept", accept_key)
                 .header("Sec-WebSocket-Protocol", proto_hdr)
-                .header("Sec-WebSocket-Extensions", "")
                 .body(Full::new(Bytes::new()))
                 .unwrap());
         }
@@ -1329,6 +1328,7 @@ mod tests {
             .await
             .expect("TG Web WS upgrade failed");
         assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert!(resp.headers().get("sec-websocket-extensions").is_none());
         let _ = ws.close(None).await;
     }
 
