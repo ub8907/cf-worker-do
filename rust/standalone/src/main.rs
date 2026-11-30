@@ -366,6 +366,7 @@ async fn handle_request(
                 .header("Upgrade", "websocket")
                 .header("Sec-WebSocket-Accept", accept_key)
                 .header("Sec-WebSocket-Protocol", proto_hdr)
+                .header("Sec-WebSocket-Extensions", "")
                 .body(Full::new(Bytes::new()))
                 .unwrap());
         }
@@ -429,6 +430,10 @@ async fn handle_request(
                                 .header("Cache-Control", "no-store")
                                 .header("Referrer-Policy", "no-referrer")
                                 .header("X-Content-Type-Options", "nosniff")
+                                .header(
+                                    "Permissions-Policy",
+                                    "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), idle-detection=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-create=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), web-share=(), xr-spatial-tracking=()",
+                                )
                                 .body(Full::new(Bytes::from(body)))
                                 .unwrap());
                         }
@@ -519,6 +524,7 @@ struct CliOptions {
     password: Option<String>,
     sub_path: Option<String>,
     secret: Option<String>,
+    cfip: Option<String>,
     pid_file: PathBuf,
     log_file: PathBuf,
     log_level: Option<LogLevel>,
@@ -590,6 +596,7 @@ where
         password: None,
         sub_path: None,
         secret: None,
+        cfip: None,
         pid_file: default_pid_file(),
         log_file: default_log_file(),
         log_level: None,
@@ -614,6 +621,7 @@ where
             "--password" => opts.password = Some(next_flag_val(&mut iter, "--password")?),
             "--sub-path" => opts.sub_path = Some(next_flag_val(&mut iter, "--sub-path")?),
             "--secret" => opts.secret = Some(next_flag_val(&mut iter, "--secret")?),
+            "--cfip" => opts.cfip = Some(next_flag_val(&mut iter, "--cfip")?),
             "--pid-file" => opts.pid_file = PathBuf::from(next_flag_val(&mut iter, "--pid-file")?),
             "--log-file" => opts.log_file = PathBuf::from(next_flag_val(&mut iter, "--log-file")?),
             "--log" => {
@@ -647,6 +655,7 @@ fn print_help() {
          --password <PASS>      Panel & TRO password (default: 123456, env: PASSWORD)\n  \
          --sub-path <PATH>      Subscription path (default: UUID, env: SUB_PATH)\n  \
          --secret <HEX>         TG Web bridge secret (default: UUID, env: SECRET)\n  \
+         --cfip <LIST>          Preferred CF endpoints list (comma/newline separated, env: CFIP)\n  \
          --log <MODE>           Real-time log switch: off | on | info | debug (default: on, env: LOG)\n  \
          --no-log, --quiet      Disable runtime console logs\n  \
          --debug, -v            Enable verbose debug logs\n  \
@@ -815,6 +824,9 @@ fn build_overrides(opts: &CliOptions) -> (String, HashMap<String, String>) {
     if let Some(v) = &opts.secret {
         overrides.insert("SECRET".to_string(), v.clone());
     }
+    if let Some(v) = &opts.cfip {
+        overrides.insert("CFIP".to_string(), v.clone());
+    }
 
     (
         listen_addr.unwrap_or_else(|| "0.0.0.0:8080".to_string()),
@@ -857,6 +869,9 @@ fn spawn_detached_child(opts: &CliOptions) -> Result<std::process::Child, String
     }
     if let Some(v) = &opts.secret {
         cmd.arg("--secret").arg(v);
+    }
+    if let Some(v) = &opts.cfip {
+        cmd.arg("--cfip").arg(v);
     }
     if let Some(lvl) = opts.log_level {
         cmd.arg("--log").arg(log_level_name(lvl));
@@ -1166,6 +1181,24 @@ mod tests {
         let sub = build_subscription_b64(&cfg, "example.com");
         assert!(!sub.is_empty());
 
+        let default_cfip = config::parse_cfip_list(None);
+        assert_eq!(default_cfip.len(), 10);
+        assert_eq!(default_cfip[0], "mfa.gov.ua#SG");
+        assert_eq!(default_cfip[9], "www.nexusmods.com#HK");
+
+        let newline_cfip = config::parse_cfip_list(Some("1.1.1.1:8443#A\n2.2.2.2:abc#B"));
+        assert_eq!(newline_cfip, vec!["1.1.1.1:8443#A", "2.2.2.2:abc#B"]);
+        let mut custom_ov = HashMap::new();
+        custom_ov.insert("CFIP".to_string(), "1.1.1.1:8443#A\n2.2.2.2:abc#B".to_string());
+        let custom_sub = build_subscription_b64(&resolve_config(&custom_ov), "example.com");
+        let decoded_sub = String::from_utf8(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, custom_sub).unwrap(),
+        )
+        .unwrap();
+        assert!(decoded_sub.contains("@1.1.1.1:8443?"));
+        assert!(decoded_sub.contains("@2.2.2.2:443?"));
+        assert!(parser::is_speedtest_site("ovo.speedtestcustom.com"));
+
         let uuid_bytes = hex::decode("f0ebd662288e42cdb67987c4b4f587e4").unwrap();
         let mut pkt = vec![0u8];
         pkt.extend_from_slice(&uuid_bytes);
@@ -1247,8 +1280,11 @@ mod tests {
         let bridge_req = format!(
             "GET /?bridge={cap} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
         );
-        let (st, _hdrs, body) = raw_http(addr, &bridge_req, &[]).await;
+        let (st, bridge_hdrs, body) = raw_http(addr, &bridge_req, &[]).await;
         assert_eq!(st, 200);
+        assert!(bridge_hdrs
+            .to_ascii_lowercase()
+            .contains("permissions-policy:"));
         let html = String::from_utf8(body).unwrap();
         let marker = "seed=\"";
         let start = html.find(marker).expect("seed missing in bridge page") + marker.len();

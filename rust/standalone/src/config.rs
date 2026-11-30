@@ -8,27 +8,23 @@ pub const DEFAULT_SUB_PATH: &str = "link";
 pub const DEFAULT_ECH_CONFIG: &str = "cloudflare-ech.com+https://dns.alidns.com/dns-query";
 
 pub const DEFAULT_CFIP_RAW: &str = "\
-ip.sb:443#US,\
-cloudflare.182682.xyz:443#US,\
-joeyblog.eu.org:443#CF,\
-cf.877774.xyz:443#SG,\
-yx.887141.xyz:443#HK,\
-bestcf.top:443#JP,\
-cf.090227.xyz:443#KR,\
-saas.sin.fan:443#TW,\
-cdn.2020111.xyz:443#DE,\
-cfip.1323123.xyz:443#UK,\
-cf.zhetengsha.eu.org:443#FR,\
-172.64.52.2:443#NL,\
-104.19.61.99:443#CA,\
-104.16.25.254:443#AU,\
-172.64.229.10:443#JP2";
+mfa.gov.ua#SG,\
+saas.sin.fan#HK,\
+store.ubi.com#SG,\
+openai.com#JP,\
+cf.0sm.com#US,\
+www.shopify.com#KR,\
+cf.877774.xyz#HK,\
+cdns.doon.eu.org#JP,\
+cdn.664667.xyz#TW,\
+www.nexusmods.com#HK";
 
 pub const SPEEDTEST_DOMAINS: &[&str] = &[
     "speedtest.net",
     "fast.com",
     "speedtest.cn",
     "speed.cloudflare.com",
+    "ovo.speedtestcustom.com",
     "speed.ustc.edu.cn",
     "test.ustc.edu.cn",
     "speedtest.tokyo2.linode.com",
@@ -82,6 +78,7 @@ pub const TG_LIMITS: TgLimits = TgLimits {
 };
 
 pub const DN_PACK: usize = 65536;
+pub const UP_PACK: usize = 20 * 1024;
 pub const DN_MS: u64 = 1;
 
 #[inline]
@@ -135,12 +132,19 @@ pub fn parse_bool_str(val: Option<&str>, fallback: bool) -> bool {
 }
 
 pub fn parse_cfip_list(raw: Option<&str>) -> Vec<String> {
-    let source = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_CFIP_RAW);
-    source
-        .split(',')
+    if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let items: Vec<String> = trimmed
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    DEFAULT_CFIP_RAW
+        .split(['\n', ','])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)

@@ -1,7 +1,7 @@
 use crate::config::{parse_cfip_list, tro_scheme, vls_scheme, AppConfig};
 use crate::parser::b64_std_encode;
 
-fn parse_cdn_item(cdn_item: &str) -> (String, String, String) {
+fn parse_cdn_item(cdn_item: &str) -> (String, u16, String) {
     let mut raw = cdn_item;
     let mut node_name = String::new();
     if let Some((left, right)) = cdn_item.split_once('#') {
@@ -9,20 +9,22 @@ fn parse_cdn_item(cdn_item: &str) -> (String, String, String) {
         node_name = right.to_string();
     }
     let mut host = raw.to_string();
-    let mut port = "443".to_string();
+    let mut port = 443u16;
     if raw.starts_with('[') {
         if let Some(ipv6_end) = raw.find("]:") {
             host = raw[..=ipv6_end].to_string();
-            let p = raw[ipv6_end + 2..].trim();
-            if !p.is_empty() {
-                port = p.to_string();
+            if let Ok(p) = raw[ipv6_end + 2..].trim().parse::<u16>() {
+                if p > 0 {
+                    port = p;
+                }
             }
         }
     } else if let Some((h, p_str)) = raw.split_once(':') {
         host = h.to_string();
-        let p = p_str.trim();
-        if !p.is_empty() {
-            port = p.to_string();
+        if let Ok(p) = p_str.trim().parse::<u16>() {
+            if p > 0 {
+                port = p;
+            }
         }
     }
     (host, port, node_name)

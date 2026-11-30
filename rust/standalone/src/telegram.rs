@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::config::{join_parts, tg_proto_prefix, BAD_HEADS, DN_MS, DN_PACK, TG_LIMITS};
+use crate::config::{join_parts, tg_proto_prefix, BAD_HEADS, DN_MS, DN_PACK, TG_LIMITS, UP_PACK};
 use crate::crypto::{ct_eq_bytes, ct_eq_str, hmac_sha256, rand_bytes, sha256_bytes, CtrStream};
 use crate::parser::{b64_url_decode, b64_url_encode, norm_hex, now_ms, valid_host};
 
@@ -776,6 +776,12 @@ fn spawn_encrypted_stream(
 
         if up_tx.send(Some(up_wire.to_vec())).is_err() {
             crate::log_warn!("TG", "stream={stream_id} failed queuing initial head to upstream");
+            while let Some((_, ack)) = pending.pop_front() {
+                let _ = ack.send(false);
+            }
+            if let Ok(mut g) = inner.lock() {
+                let _ = g.end_stream(stream_id, true);
+            }
             return;
         }
 
@@ -786,8 +792,9 @@ fn spawn_encrypted_stream(
         tokio::spawn(async move {
             let mut stash = VecDeque::<Vec<u8>>::new();
             let mut eof = false;
+            let mut closed_externally = false;
 
-            loop {
+            'dn_loop: loop {
                 let first = if let Some(f) = stash.pop_front() {
                     f
                 } else if eof {
@@ -846,16 +853,20 @@ fn spawn_encrypted_stream(
                 while offset < out.len() {
                     let wait_notify = {
                         let Ok(mut st_guard) = inner_dn.lock() else {
-                            break;
+                            closed_externally = true;
+                            break 'dn_loop;
                         };
                         if st_guard.closed {
-                            return;
+                            closed_externally = true;
+                            break 'dn_loop;
                         }
                         let Some(st) = st_guard.streams.get_mut(&stream_id) else {
-                            return;
+                            closed_externally = true;
+                            break 'dn_loop;
                         };
                         if st.closed {
-                            return;
+                            closed_externally = true;
+                            break 'dn_loop;
                         }
                         if st.out_win == 0 {
                             Some(st.wake.clone())
@@ -879,18 +890,22 @@ fn spawn_encrypted_stream(
             }
 
             let _ = up_tx_dn.send(None);
-            if let Ok(mut g) = inner_dn.lock() {
-                let _ = g.end_stream(stream_id, true);
+            if !closed_externally {
+                if let Ok(mut g) = inner_dn.lock() {
+                    let _ = g.end_stream(stream_id, true);
+                }
             }
         });
 
-        let mut process = |chunk: Vec<u8>, ack: oneshot::Sender<bool>| -> bool {
-            let plain = in_dec.crypt_vec(&chunk);
-            let pkts = match pkt_buf.push(&plain) {
+        let mut process_batch = |mut batch: Vec<u8>, acks: Vec<oneshot::Sender<bool>>| -> bool {
+            in_dec.crypt_in_place(&mut batch);
+            let pkts = match pkt_buf.push(&batch) {
                 Ok(p) => p,
                 Err(e) => {
                     crate::log_err!("TG", "stream={stream_id} packet buffer error: {e}");
-                    let _ = ack.send(false);
+                    for ack in acks {
+                        let _ = ack.send(false);
+                    }
                     return false;
                 }
             };
@@ -900,31 +915,86 @@ fn spawn_encrypted_stream(
                 for pkt in pkts {
                     combined.extend_from_slice(&pkt);
                 }
-                let wire = up_enc.crypt_vec(&combined);
-                if up_tx.send(Some(wire)).is_err() {
-                    let _ = ack.send(false);
+                up_enc.crypt_in_place(&mut combined);
+                if up_tx.send(Some(combined)).is_err() {
+                    for ack in acks {
+                        let _ = ack.send(false);
+                    }
                     return false;
                 }
             }
-            let _ = ack.send(true);
+            for ack in acks {
+                let _ = ack.send(true);
+            }
             true
         };
 
-        while let Some((chunk, ack)) = pending.pop_front() {
-            if !process(chunk, ack) {
+        while !pending.is_empty() {
+            let Some((mut batch, first_ack)) = pending.pop_front() else {
+                break;
+            };
+            let mut acks = vec![first_ack];
+            while batch.len() < UP_PACK {
+                let Some(front) = pending.front() else {
+                    break;
+                };
+                if !front.0.is_empty() && batch.len() + front.0.len() > UP_PACK {
+                    break;
+                }
+                if let Some((more, ack)) = pending.pop_front() {
+                    if !more.is_empty() {
+                        batch.extend_from_slice(&more);
+                    }
+                    acks.push(ack);
+                }
+            }
+            if !process_batch(batch, acks) {
                 let _ = up_tx.send(None);
                 return;
             }
         }
 
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                StreamCmd::Data { data, ack } => {
-                    if !process(data, ack) {
+        let mut pending_cmd: Option<StreamCmd> = None;
+        loop {
+            let first = match pending_cmd.take() {
+                Some(c) => c,
+                None => match rx.recv().await {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            let (mut batch, mut acks) = match first {
+                StreamCmd::Data { data, ack } => (data, vec![ack]),
+                StreamCmd::Close => break,
+            };
+            let mut got_close = false;
+            while batch.len() < UP_PACK {
+                match rx.try_recv() {
+                    Ok(StreamCmd::Data { data, ack }) => {
+                        if !data.is_empty() && batch.len() + data.len() > UP_PACK {
+                            pending_cmd = Some(StreamCmd::Data { data, ack });
+                            break;
+                        }
+                        if !data.is_empty() {
+                            batch.extend_from_slice(&data);
+                        }
+                        acks.push(ack);
+                    }
+                    Ok(StreamCmd::Close) => {
+                        got_close = true;
                         break;
                     }
+                    Err(_) => break,
                 }
-                StreamCmd::Close => break,
+            }
+            if got_close {
+                for ack in acks {
+                    let _ = ack.send(false);
+                }
+                break;
+            }
+            if !process_batch(batch, acks) {
+                break;
             }
         }
         let _ = up_tx.send(None);

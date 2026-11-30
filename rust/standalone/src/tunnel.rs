@@ -774,24 +774,40 @@ impl MuxHandler {
                 let mut reply = Vec::new();
                 let mut tmp = [0u8; 2048];
                 let mut expected: Option<usize> = None;
-                while let Ok(n) = sock.read(&mut tmp).await {
-                    if n == 0 {
+                let mut read_err = false;
+                loop {
+                    if closed_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    reply.extend_from_slice(&tmp[..n]);
-                    if expected.is_none() && reply.len() >= 2 {
-                        expected = Some(u16::from_be_bytes([reply[0], reply[1]]) as usize);
-                    }
-                    if let Some(len) = expected {
-                        if reply.len() >= 2 + len {
-                            if let Ok(mut g) = inner_dns.lock() {
-                                if !g.destroyed && !closed_flag.load(Ordering::Relaxed) {
-                                    g.send_chunks(sid, &reply[2..2 + len]);
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            reply.extend_from_slice(&tmp[..n]);
+                            if expected.is_none() && reply.len() >= 2 {
+                                expected = Some(u16::from_be_bytes([reply[0], reply[1]]) as usize);
+                            }
+                            if let Some(len) = expected {
+                                if reply.len() >= 2 + len {
+                                    if let Ok(mut g) = inner_dns.lock() {
+                                        if !g.destroyed && !closed_flag.load(Ordering::Relaxed) {
+                                            g.send_chunks(sid, &reply[2..2 + len]);
+                                        }
+                                    }
+                                    break;
                                 }
                             }
+                        }
+                        Err(_) => {
+                            read_err = true;
                             break;
                         }
                     }
+                }
+                if read_err {
+                    if let Ok(mut g) = inner_dns.lock() {
+                        g.terminate(sid, true, true);
+                    }
+                    break;
                 }
             }
         });
@@ -808,6 +824,7 @@ impl MuxHandler {
             for id in ids {
                 g.terminate(id, false, false);
             }
+            g.sessions.clear();
             let _ = g.ws_tx.send(WsOut::Close);
         }
     }
