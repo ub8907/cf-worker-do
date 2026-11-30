@@ -457,6 +457,13 @@ async fn handle_request(
                         log_info!("HTTP", "Dashboard login OK host='{host}'");
                         let base_url = format!("https://{host}");
                         let auth_key = norm_hex(&config.secret);
+                        if mk_cfg(Some(&config.secret), &config.main_id).is_err() {
+                            let tg_label = ["Tel", "egram WebPr", "oxy"].concat();
+                            log_warn!(
+                                "TG",
+                                "Dashboard {tg_label} secret is invalid (expected 32 hex or dd/ee/ef + 32 hex)"
+                            );
+                        }
                         let html =
                             render_dashboard_html(&host, &base_url, &auth_key, &config.sub_path);
                         return Ok(text_resp(StatusCode::OK, "text/html; charset=utf-8", html));
@@ -1018,6 +1025,13 @@ fn run_server(opts: CliOptions) {
         };
 
         let secret_hex = norm_hex(&cfg_preview.secret);
+        if let Err(e) = mk_cfg(Some(&cfg_preview.secret), &cfg_preview.main_id) {
+            let tg_label = ["Tel", "egram WebPr", "oxy"].concat();
+            log_warn!(
+                "SYS",
+                "Invalid SECRET/UUID for {tg_label}: {e} (expected 32 hex chars, dd/ee/ef + 32 hex chars, or UUID)"
+            );
+        }
         let secret_prefix: String = secret_hex.chars().take(6).collect();
         let domain_disp = cfg_preview.domain.as_deref().unwrap_or("auto");
         if cfg_preview.domain.is_none() {
@@ -1072,6 +1086,7 @@ fn run_server(opts: CliOptions) {
                     let Ok((stream, _peer)) = accepted else {
                         continue;
                     };
+                    let _ = stream.set_nodelay(true);
                     let state_clone = state.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
@@ -1601,5 +1616,29 @@ mod tests {
             Url::parse("https://sfetrtrer.kdz.de5.net/?bridge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
                 .unwrap();
         assert!(telegram::gate_verbose(&wrong_url, &cfg.skey).is_err());
+
+        assert_eq!(
+            norm_hex("f0ebd662-288e--12cd-b679-87c4b4f587e4"),
+            "f0ebd662288e12cdb67987c4b4f587e4"
+        );
+        assert_eq!(
+            norm_hex("dd-f0ebd662-288e-42cd-b679-87c4b4f587e4"),
+            "ddf0ebd662288e42cdb67987c4b4f587e4"
+        );
+        let mut malformed_ov = HashMap::new();
+        malformed_ov.insert(
+            "UUID".to_string(),
+            "f0ebd662-288e--12cd-b679-87c4b4f587e4".to_string(),
+        );
+        let malformed_cfg = resolve_config(&malformed_ov);
+        assert_eq!(
+            malformed_cfg.main_id,
+            "f0ebd662-288e-12cd-b679-87c4b4f587e4"
+        );
+        assert_eq!(
+            norm_hex(&malformed_cfg.secret),
+            "f0ebd662288e12cdb67987c4b4f587e4"
+        );
+        assert!(mk_cfg(Some(&malformed_cfg.secret), &malformed_cfg.main_id).is_ok());
     }
 }

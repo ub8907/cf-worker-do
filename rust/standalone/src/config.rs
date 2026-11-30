@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::parser::normalize_domain;
+use crate::parser::{norm_uuid, normalize_domain};
 
 pub const DEFAULT_PASSWORD: &str = "123456";
 pub const DEFAULT_MAIN_ID: &str = "f0ebd662-288e-42cd-b679-87c4b4f587e4";
@@ -70,19 +70,19 @@ pub const TG_LIMITS: TgLimits = TgLimits {
     max_packet_size: 16 * 1024 * 1024,
     frame_max_payload: 1024 * 1024,
     max_split_frames: 4096,
-    initial_window: 1048576,
-    max_pending_items: 4096,
+    initial_window: 4 * 1024 * 1024,
+    max_pending_items: 16384,
     max_active_lanes: 256,
     max_used_lanes: 4096,
     max_leases: 4096,
-    dn_chunk_size: 262144,
+    dn_chunk_size: 65536,
     bootstrap_ttl_ms: 15 * 60 * 1000,
     session_ttl_ms: 24 * 60 * 60 * 1000,
     upstream_timeout_ms: 10000,
 };
 
-pub const DN_PACK: usize = 32768;
-pub const DN_MS: u64 = 4;
+pub const DN_PACK: usize = 65536;
+pub const DN_MS: u64 = 1;
 
 #[inline]
 pub fn join_parts(parts: &[&str]) -> String {
@@ -165,7 +165,7 @@ pub fn resolve_config(overrides: &HashMap<String, String>) -> AppConfig {
     };
 
     let main_id = get_var(&["UUID", "uuid"])
-        .map(|s| s.trim().to_string())
+        .map(|s| norm_uuid(&s))
         .unwrap_or_else(|| DEFAULT_MAIN_ID.to_string());
 
     let raw_sub = get_var(&["SUB_PATH", "subpath"])

@@ -51,19 +51,37 @@ pub fn normalize_domain(raw: &str) -> Result<String, &'static str> {
 
 pub fn norm_hex(v: &str) -> String {
     let trimmed = v.trim().to_ascii_lowercase();
-    let b = trimmed.as_bytes();
-    if b.len() == 36
-        && b[8] == b'-'
-        && b[13] == b'-'
-        && b[18] == b'-'
-        && b[23] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
-    {
-        return trimmed.replace('-', "");
+    if trimmed.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        let stripped = trimmed.replace('-', "");
+        let sb = stripped.as_bytes();
+        let valid_32 = sb.len() == 32;
+        let valid_34 = sb.len() == 34
+            && (stripped.starts_with("dd")
+                || stripped.starts_with("ee")
+                || stripped.starts_with("ef"));
+        if valid_32 || valid_34 {
+            return stripped;
+        }
     }
     trimmed
+}
+
+pub fn norm_uuid(v: &str) -> String {
+    let trimmed = v.trim();
+    if trimmed.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        let stripped = trimmed.replace('-', "").to_ascii_lowercase();
+        if stripped.len() == 32 {
+            return format!(
+                "{}-{}-{}-{}-{}",
+                &stripped[0..8],
+                &stripped[8..12],
+                &stripped[12..16],
+                &stripped[16..20],
+                &stripped[20..32]
+            );
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn format_identifier(bytes: &[u8]) -> Option<String> {

@@ -207,9 +207,11 @@ async fn connect_tcp_host(host: &str, port: u16) -> Result<TcpStream, String> {
     } else {
         format!("{host}:{port}")
     };
-    TcpStream::connect(&addr)
+    let sock = TcpStream::connect(&addr)
         .await
-        .map_err(|e| format!("TCP connect {addr} failed: {e}"))
+        .map_err(|e| format!("TCP connect {addr} failed: {e}"))?;
+    let _ = sock.set_nodelay(true);
+    Ok(sock)
 }
 
 
@@ -265,7 +267,7 @@ fn start_tcp_pump(
     });
 
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 65536];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -827,16 +829,36 @@ pub async fn run_vls_session<S>(
 
     tokio::spawn(async move {
         while let Some(msg) = ws_rx.recv().await {
-            match msg {
-                WsOut::Binary(b) => {
-                    if sink.send(Message::Binary(b.into())).await.is_err() {
-                        break;
+            let WsOut::Binary(b) = msg else {
+                let _ = sink.close().await;
+                break;
+            };
+            let mut batch_bytes = b.len();
+            if sink.feed(Message::Binary(b.into())).await.is_err() {
+                break;
+            }
+            let mut fed = 1usize;
+            let mut err_break = false;
+            while fed < 32 && batch_bytes < 512 * 1024 {
+                match ws_rx.try_recv() {
+                    Ok(WsOut::Binary(more)) => {
+                        batch_bytes += more.len();
+                        if sink.feed(Message::Binary(more.into())).await.is_err() {
+                            err_break = true;
+                            break;
+                        }
+                        fed += 1;
                     }
+                    Ok(WsOut::Close) => {
+                        let _ = sink.flush().await;
+                        let _ = sink.close().await;
+                        return;
+                    }
+                    Err(_) => break,
                 }
-                WsOut::Close => {
-                    let _ = sink.close().await;
-                    break;
-                }
+            }
+            if err_break || sink.flush().await.is_err() {
+                break;
             }
         }
     });

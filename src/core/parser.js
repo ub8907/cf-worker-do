@@ -81,11 +81,17 @@ export function validHost(v) {
   return host;
 }
 
-/** Normalize UUID with hyphens to 32-char hex string; leave other formats intact for keyFrom. */
+/** Normalize UUID / hyphenated hex secret to clean lowercase hex; leave other formats intact for keyFrom. */
 export function normHex(v) {
   const str = String(v || '').trim().toLowerCase();
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(str)) {
-    return str.replace(/-/g, '');
+  if (/^[0-9a-f-]+$/.test(str)) {
+    const stripped = str.replace(/-/g, '');
+    if (
+      stripped.length === 32 ||
+      (stripped.length === 34 && /^(dd|ee|ef)/.test(stripped))
+    ) {
+      return stripped;
+    }
   }
   return str;
 }

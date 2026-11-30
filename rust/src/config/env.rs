@@ -1,4 +1,5 @@
 use super::constants::{join_parts, DEFAULT_ECH_CONFIG};
+use crate::core::parser::norm_uuid;
 
 pub const DEFAULT_PASSWORD: &str = "123456";
 pub const DEFAULT_MAIN_ID: &str = "f0ebd662-288e-42cd-b679-87c4b4f587e4";
@@ -43,7 +44,7 @@ pub fn resolve_env(env: &dyn EnvLookup, persisted_relay_ip: Option<&str>) -> App
     let main_id = env
         .get_var("UUID")
         .or_else(|| env.get_var("uuid"))
-        .map(|s| s.trim().to_string())
+        .map(|s| norm_uuid(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_MAIN_ID.to_string());
 

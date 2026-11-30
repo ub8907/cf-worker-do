@@ -555,7 +555,7 @@ async fn connect_upstream_tg(
 
         let (ws_stream, resp) = match timeout(
             Duration::from_millis(TG_LIMITS.upstream_timeout_ms),
-            tokio_tungstenite::connect_async(req),
+            tokio_tungstenite::connect_async_with_config(req, None, true),
         )
         .await
         {
@@ -588,17 +588,40 @@ async fn connect_upstream_tg(
         let host_up = host.clone();
         tokio::spawn(async move {
             while let Some(item) = up_rx.recv().await {
-                match item {
-                    Some(bytes) => {
-                        if let Err(e) = sink.send(Message::Binary(bytes.into())).await {
-                            crate::log_warn!("TG", "Upstream {host_up} write error: {e}");
-                            break;
+                let Some(bytes) = item else {
+                    let _ = sink.close().await;
+                    break;
+                };
+                if let Err(e) = sink.feed(Message::Binary(bytes.into())).await {
+                    crate::log_warn!("TG", "Upstream {host_up} write error: {e}");
+                    break;
+                }
+                let mut fed = 1usize;
+                let mut should_close = false;
+                while fed < 32 {
+                    match up_rx.try_recv() {
+                        Ok(Some(more)) => {
+                            if let Err(e) = sink.feed(Message::Binary(more.into())).await {
+                                crate::log_warn!("TG", "Upstream {host_up} write error: {e}");
+                                should_close = true;
+                                break;
+                            }
+                            fed += 1;
                         }
+                        Ok(None) => {
+                            let _ = sink.flush().await;
+                            let _ = sink.close().await;
+                            return;
+                        }
+                        Err(_) => break,
                     }
-                    None => {
-                        let _ = sink.close().await;
-                        break;
-                    }
+                }
+                if should_close {
+                    break;
+                }
+                if let Err(e) = sink.flush().await {
+                    crate::log_warn!("TG", "Upstream {host_up} flush error: {e}");
+                    break;
                 }
             }
         });
@@ -787,7 +810,7 @@ fn spawn_encrypted_stream(
                         }
                     }
                     let mut queued: usize = stash.iter().map(|v| v.len()).sum();
-                    if !eof && queued < DN_PACK - first.len() {
+                    if first.len() < 4096 && !eof && queued < DN_PACK - first.len() {
                         let need = DN_PACK - first.len();
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(DN_MS);
                         while queued < need && !eof {
@@ -816,11 +839,11 @@ fn spawn_encrypted_stream(
                     }
                 }
 
-                let plain = up_dec.crypt_vec(&out);
-                let ciphered = in_enc.crypt_vec(&plain);
+                up_dec.crypt_in_place(&mut out);
+                in_enc.crypt_in_place(&mut out);
 
                 let mut offset = 0usize;
-                while offset < ciphered.len() {
+                while offset < out.len() {
                     let wait_notify = {
                         let Ok(mut st_guard) = inner_dn.lock() else {
                             break;
@@ -839,16 +862,18 @@ fn spawn_encrypted_stream(
                         } else {
                             let n = TG_LIMITS
                                 .dn_chunk_size
-                                .min(ciphered.len() - offset)
+                                .min(out.len() - offset)
                                 .min(st.out_win as usize);
                             st.out_win -= n as u32;
-                            let _ = st_guard.send_frame(2, stream_id, &ciphered[offset..offset + n]);
+                            let _ = st_guard.send_frame(2, stream_id, &out[offset..offset + n]);
                             offset += n;
                             None
                         }
                     };
                     if let Some(wake) = wait_notify {
                         wake.notified().await;
+                    } else if offset < out.len() {
+                        tokio::task::yield_now().await;
                     }
                 }
             }
@@ -1272,17 +1297,42 @@ pub async fn run_tg_session<S>(
     let tok_send = tok_prefix.clone();
     tokio::spawn(async move {
         while let Some(msg) = ws_rx.recv().await {
-            match msg {
-                WsOutMsg::Binary(b) => {
-                    if let Err(e) = sink.send(Message::Binary(b.into())).await {
-                        crate::log_warn!("TG", "WS lane={sid} token={tok_send}... send error: {e}");
-                        break;
+            let WsOutMsg::Binary(b) = msg else {
+                let _ = sink.close().await;
+                break;
+            };
+            let mut batch_bytes = b.len();
+            if let Err(e) = sink.feed(Message::Binary(b.into())).await {
+                crate::log_warn!("TG", "WS lane={sid} token={tok_send}... send error: {e}");
+                break;
+            }
+            let mut fed = 1usize;
+            let mut err_break = false;
+            while fed < 32 && batch_bytes < 512 * 1024 {
+                match ws_rx.try_recv() {
+                    Ok(WsOutMsg::Binary(more)) => {
+                        batch_bytes += more.len();
+                        if let Err(e) = sink.feed(Message::Binary(more.into())).await {
+                            crate::log_warn!("TG", "WS lane={sid} token={tok_send}... send error: {e}");
+                            err_break = true;
+                            break;
+                        }
+                        fed += 1;
                     }
+                    Ok(WsOutMsg::Close) => {
+                        let _ = sink.flush().await;
+                        let _ = sink.close().await;
+                        return;
+                    }
+                    Err(_) => break,
                 }
-                WsOutMsg::Close => {
-                    let _ = sink.close().await;
-                    break;
-                }
+            }
+            if err_break {
+                break;
+            }
+            if let Err(e) = sink.flush().await {
+                crate::log_warn!("TG", "WS lane={sid} token={tok_send}... flush error: {e}");
+                break;
             }
         }
     });
