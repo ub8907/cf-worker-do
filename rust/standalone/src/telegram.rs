@@ -883,8 +883,6 @@ fn spawn_encrypted_stream(
                     };
                     if let Some(wake) = wait_notify {
                         wake.notified().await;
-                    } else if offset < out.len() {
-                        tokio::task::yield_now().await;
                     }
                 }
             }
@@ -909,14 +907,9 @@ fn spawn_encrypted_stream(
                     return false;
                 }
             };
-            if !pkts.is_empty() {
-                let total_len: usize = pkts.iter().map(|p| p.len()).sum();
-                let mut combined = Vec::with_capacity(total_len);
-                for pkt in pkts {
-                    combined.extend_from_slice(&pkt);
-                }
-                up_enc.crypt_in_place(&mut combined);
-                if up_tx.send(Some(combined)).is_err() {
+            for mut pkt in pkts {
+                up_enc.crypt_in_place(&mut pkt);
+                if up_tx.send(Some(pkt)).is_err() {
                     for ack in acks {
                         let _ = ack.send(false);
                     }
@@ -1061,7 +1054,7 @@ impl SessionInner {
             if !st.closed {
                 st.closed = true;
                 st.pending_items = 0;
-                st.wake.notify_waiters();
+                st.wake.notify_one();
                 st.handle.close();
             }
         }
@@ -1284,7 +1277,7 @@ impl SessionInner {
                     if let Some(st) = this.streams.get_mut(&fsid) {
                         if !st.closed {
                             st.out_win = st.out_win.saturating_add(delta);
-                            st.wake.notify_waiters();
+                            st.wake.notify_one();
                         }
                     }
                 }
